@@ -1284,6 +1284,9 @@ impl CaelusIpcClient {
                     }
                 }
                 FrameType::StreamEnd => {
+                    if let Some(event) = turn_completed_event(&frame.payload) {
+                        on_event(&event);
+                    }
                     break;
                 }
                 FrameType::Error => {
@@ -1349,9 +1352,31 @@ impl CaelusIpcClient {
     }
 }
 
+fn turn_completed_event(payload: &[u8]) -> Option<serde_json::Value> {
+    let end_json = serde_json::from_slice::<serde_json::Value>(payload).ok()?;
+    let notices = end_json.get("notices")?.as_array()?;
+    if notices.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "event": "turn_completed",
+        "notices": notices,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_turn_completed_event_forwards_notices() {
+        let event = turn_completed_event(br#"{"status":"completed","notices":["Memory consolidated"]}"#)
+            .expect("notices should produce an event");
+        assert_eq!(event["event"], "turn_completed");
+        assert_eq!(event["notices"][0], "Memory consolidated");
+        assert!(turn_completed_event(br#"{"status":"completed","notices":[]}"#).is_none());
+        assert!(turn_completed_event(br#"{"status":"completed"}"#).is_none());
+    }
 
     #[test]
     fn test_frame_header_serialization_and_parsing() {
