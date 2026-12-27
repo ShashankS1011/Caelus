@@ -427,7 +427,6 @@ class NamedPipeServer:
 
         timeout_sec = max(1, int(round((request.expires_at - time.time()) if request.expires_at else 30)))
         from caelus.security.log_scrubber import scrub_secrets_from_string
-from caelus.win32_types import configure_advapi32, configure_kernel32
         explanation = scrub_secrets_from_string(
             request.reason or f"Tool '{request.tool_name}' requires interactive approval."
         )
@@ -1065,7 +1064,6 @@ from caelus.win32_types import configure_advapi32, configure_kernel32
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
                 except Exception as exc:
                     from caelus.security.log_scrubber import scrub_secrets_from_string
-from caelus.win32_types import configure_advapi32, configure_kernel32
                     resp_payload = {
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -1136,7 +1134,6 @@ from caelus.win32_types import configure_advapi32, configure_kernel32
                 payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
             except Exception as exc:
                 from caelus.security.log_scrubber import scrub_secrets_from_string
-from caelus.win32_types import configure_advapi32, configure_kernel32
                 payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": scrub_secrets_from_string(str(exc))}}
             self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
 
@@ -1153,7 +1150,6 @@ from caelus.win32_types import configure_advapi32, configure_kernel32
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
                 except Exception as exc:
                     from caelus.security.log_scrubber import scrub_secrets_from_string
-from caelus.win32_types import configure_advapi32, configure_kernel32
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": scrub_secrets_from_string(str(exc))}}
                 self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=resp_payload))
 
@@ -1198,7 +1194,6 @@ from caelus.win32_types import configure_advapi32, configure_kernel32
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
                 except Exception as exc:
                     from caelus.security.log_scrubber import scrub_secrets_from_string
-from caelus.win32_types import configure_advapi32, configure_kernel32
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": scrub_secrets_from_string(str(exc))}}
                 self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=resp_payload))
 

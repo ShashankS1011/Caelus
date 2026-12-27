@@ -43,9 +43,21 @@ class CRYPTPROTECT_PROMPTSTRUCT(ctypes.Structure):
     ]
 
 
-def _set_signature(func: Any, argtypes: list, restype: Any) -> None:
+_configured: dict = {}
+
+
+def _set_signature(dll: Any, name: str, argtypes: list, restype: Any) -> None:
+    key = (id(dll), name)
+    signature = (tuple(argtypes), restype)
+    cached = _configured.get(key)
+    if cached is not None and cached[0] is dll and cached[1] == signature:
+        return
+    func = getattr(dll, name, None)
+    if func is None:
+        return
     func.argtypes = argtypes
     func.restype = restype
+    _configured[key] = (dll, signature)
 
 
 def configure_kernel32(
@@ -132,7 +144,7 @@ def configure_kernel32(
         ),
     }
     for name, (argtypes, restype) in signatures.items():
-        _set_signature(getattr(kernel32, name), argtypes, restype)
+        _set_signature(kernel32, name, argtypes, restype)
     if startup_info is not None and process_information is not None:
         configure_create_process(
             kernel32.CreateProcessW,
@@ -216,11 +228,10 @@ def configure_advapi32(
         ),
     }
     for name, (argtypes, restype) in signatures.items():
-        _set_signature(getattr(advapi32, name), argtypes, restype)
+        _set_signature(advapi32, name, argtypes, restype)
     if startup_info is not None and process_information is not None:
         security_pointer = ctypes.POINTER(security_attributes)
-        _set_signature(
-            advapi32.CreateProcessAsUserW,
+        _set_signature(advapi32, "CreateProcessAsUserW",
             [
                 handle,
                 wintypes.LPCWSTR,
@@ -243,8 +254,7 @@ def configure_crypt32(crypt32: Any, data_blob: Any) -> Any:
     """Apply typed signatures to the DPAPI functions Caelus calls."""
     blob_pointer = ctypes.POINTER(data_blob)
     prompt_pointer = ctypes.POINTER(CRYPTPROTECT_PROMPTSTRUCT)
-    _set_signature(
-        crypt32.CryptProtectData,
+    _set_signature(crypt32, "CryptProtectData",
         [
             blob_pointer,
             wintypes.LPCWSTR,
@@ -256,8 +266,7 @@ def configure_crypt32(crypt32: Any, data_blob: Any) -> Any:
         ],
         wintypes.BOOL,
     )
-    _set_signature(
-        crypt32.CryptUnprotectData,
+    _set_signature(crypt32, "CryptUnprotectData",
         [
             blob_pointer,
             ctypes.POINTER(wintypes.LPWSTR),
@@ -274,31 +283,30 @@ def configure_crypt32(crypt32: Any, data_blob: Any) -> Any:
 
 def configure_user32(user32: Any, *, point: Any = None) -> Any:
     """Apply typed signatures to the user32 functions Caelus calls."""
-    _set_signature(
-        user32.SetProcessDpiAwarenessContext,
+    _set_signature(user32, "SetProcessDpiAwarenessContext",
         [wintypes.HANDLE],
         wintypes.BOOL,
     )
     if point is not None:
-        _set_signature(user32.GetCursorPos, [ctypes.POINTER(point)], wintypes.BOOL)
-    _set_signature(user32.EnumWindows, [wintypes.LPVOID, wintypes.LPARAM], wintypes.BOOL)
-    _set_signature(user32.IsWindowVisible, [wintypes.HANDLE], wintypes.BOOL)
-    _set_signature(user32.GetWindowTextLengthW, [wintypes.HANDLE], ctypes.c_int)
-    _set_signature(user32.GetWindowTextW, [wintypes.HANDLE, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int)
-    _set_signature(user32.ShowWindow, [wintypes.HANDLE, ctypes.c_int], wintypes.BOOL)
-    _set_signature(user32.SetForegroundWindow, [wintypes.HANDLE], wintypes.BOOL)
+        _set_signature(user32, "GetCursorPos", [ctypes.POINTER(point)], wintypes.BOOL)
+    _set_signature(user32, "EnumWindows", [wintypes.LPVOID, wintypes.LPARAM], wintypes.BOOL)
+    _set_signature(user32, "IsWindowVisible", [wintypes.HANDLE], wintypes.BOOL)
+    _set_signature(user32, "GetWindowTextLengthW", [wintypes.HANDLE], ctypes.c_int)
+    _set_signature(user32, "GetWindowTextW", [wintypes.HANDLE, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int)
+    _set_signature(user32, "ShowWindow", [wintypes.HANDLE, ctypes.c_int], wintypes.BOOL)
+    _set_signature(user32, "SetForegroundWindow", [wintypes.HANDLE], wintypes.BOOL)
     return user32
 
 
 def configure_version(version: Any) -> Any:
     """Apply typed signatures to the version functions Caelus calls."""
-    _set_signature(version.GetFileVersionInfoSizeW, [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD)
-    _set_signature(version.GetFileVersionInfoW, [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID], wintypes.BOOL)
-    _set_signature(version.VerQueryValueW, [wintypes.LPVOID, wintypes.LPCWSTR, ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.UINT)], wintypes.BOOL)
+    _set_signature(version, "GetFileVersionInfoSizeW", [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD)
+    _set_signature(version, "GetFileVersionInfoW", [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID], wintypes.BOOL)
+    _set_signature(version, "VerQueryValueW", [wintypes.LPVOID, wintypes.LPCWSTR, ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.UINT)], wintypes.BOOL)
     return version
 
 
 def configure_shcore(shcore: Any) -> Any:
     """Apply typed signatures to the shcore functions Caelus calls."""
-    _set_signature(shcore.SetProcessDpiAwareness, [ctypes.c_int], ctypes.c_long)
+    _set_signature(shcore, "SetProcessDpiAwareness", [ctypes.c_int], ctypes.c_long)
     return shcore

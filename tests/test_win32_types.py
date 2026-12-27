@@ -53,12 +53,12 @@ def test_crypt32_and_user32_signatures_are_typed() -> None:
     class DataBlob(ctypes.Structure):
         _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
 
-        crypt32 = configure_crypt32(_FakeDll(), DataBlob)
-        assert crypt32.CryptProtectData.argtypes[1] is wintypes.LPCWSTR
-        assert crypt32.CryptUnprotectData.argtypes[1]._type_ is wintypes.LPWSTR
-        assert crypt32.CryptProtectData.restype is wintypes.BOOL
-        user32 = configure_user32(_FakeDll())
-        assert user32.SetProcessDpiAwarenessContext.argtypes == [wintypes.HANDLE]
+    crypt32 = configure_crypt32(_FakeDll(), DataBlob)
+    assert crypt32.CryptProtectData.argtypes[1] is wintypes.LPCWSTR
+    assert crypt32.CryptUnprotectData.argtypes[1]._type_ is wintypes.LPWSTR
+    assert crypt32.CryptProtectData.restype is wintypes.BOOL
+    user32 = configure_user32(_FakeDll())
+    assert user32.SetProcessDpiAwarenessContext.argtypes == [wintypes.HANDLE]
 
 
 def test_scoped_modules_have_no_raw_void_pointer() -> None:
@@ -70,3 +70,23 @@ def test_scoped_modules_have_no_raw_void_pointer() -> None:
     ]
     for path in paths:
         assert "c_void_p" not in path.read_text(encoding="utf_8"), path
+
+
+def test_configure_tolerates_minimal_fake_dlls_and_caches() -> None:
+    class Func:
+        pass
+
+    class Dll:
+        def __init__(self) -> None:
+            self.LocalFree = Func()
+            self.GetCursorPos = Func()
+
+    dll = Dll()
+    configure_kernel32(dll)
+    configure_user32(dll, point=wintypes.POINT)
+    assert dll.LocalFree.argtypes == [wintypes.HANDLE]
+    assert dll.GetCursorPos.restype is wintypes.BOOL
+    replacement = Func()
+    dll.LocalFree = replacement
+    configure_kernel32(dll)
+    assert not hasattr(replacement, "argtypes")
