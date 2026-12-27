@@ -119,6 +119,11 @@ def configure_kernel32(
             [handle, ctypes.POINTER(thread_entry) if thread_entry else wintypes.LPVOID],
             boolean,
         ),
+        "GetFinalPathNameByHandleW": ([handle, wintypes.LPWSTR, dword, dword], dword),
+        "GetFullPathNameW": ([wintypes.LPCWSTR, dword, wintypes.LPWSTR, ctypes.POINTER(wintypes.LPWSTR)], dword),
+        "SetHandleInformation": ([handle, dword, dword], boolean),
+        "TerminateProcess": ([handle, wintypes.UINT], boolean),
+        "WaitForMultipleObjects": ([dword, ctypes.POINTER(handle), boolean, dword], dword),
         "WaitForSingleObject": ([handle, dword], dword),
         "WaitNamedPipeW": ([wintypes.LPCWSTR, dword], boolean),
         "WriteFile": (
@@ -185,6 +190,7 @@ def configure_advapi32(
             [wintypes.LPVOID, ctypes.POINTER(wintypes.LPWSTR)],
             boolean,
         ),
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW": ([wintypes.LPCWSTR, dword, ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(dword)], boolean),
         "CreateRestrictedToken": (
             [
                 handle,
@@ -275,4 +281,24 @@ def configure_user32(user32: Any, *, point: Any = None) -> Any:
     )
     if point is not None:
         _set_signature(user32.GetCursorPos, [ctypes.POINTER(point)], wintypes.BOOL)
+    _set_signature(user32.EnumWindows, [wintypes.LPVOID, wintypes.LPARAM], wintypes.BOOL)
+    _set_signature(user32.IsWindowVisible, [wintypes.HANDLE], wintypes.BOOL)
+    _set_signature(user32.GetWindowTextLengthW, [wintypes.HANDLE], ctypes.c_int)
+    _set_signature(user32.GetWindowTextW, [wintypes.HANDLE, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int)
+    _set_signature(user32.ShowWindow, [wintypes.HANDLE, ctypes.c_int], wintypes.BOOL)
+    _set_signature(user32.SetForegroundWindow, [wintypes.HANDLE], wintypes.BOOL)
     return user32
+
+
+def configure_version(version: Any) -> Any:
+    """Apply typed signatures to the version functions Caelus calls."""
+    _set_signature(version.GetFileVersionInfoSizeW, [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD)
+    _set_signature(version.GetFileVersionInfoW, [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID], wintypes.BOOL)
+    _set_signature(version.VerQueryValueW, [wintypes.LPVOID, wintypes.LPCWSTR, ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.UINT)], wintypes.BOOL)
+    return version
+
+
+def configure_shcore(shcore: Any) -> Any:
+    """Apply typed signatures to the shcore functions Caelus calls."""
+    _set_signature(shcore.SetProcessDpiAwareness, [ctypes.c_int], ctypes.c_long)
+    return shcore
