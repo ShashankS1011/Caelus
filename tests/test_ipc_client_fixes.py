@@ -71,3 +71,17 @@ def test_stream_turn_surfaces_tool_error() -> None:
     ])
     combined = "".join(client.stream_turn("write file"))
     assert "[Tool Error] write_file: Permission denied" in combined
+
+
+def test_stream_turn_surfaces_completion_notices() -> None:
+    client = _make_client_with_frames([
+        Frame(frame_type=FrameType.STREAM_DELTA, request_id=1, payload={"event": "token", "text": "done"}),
+        Frame(
+            frame_type=FrameType.STREAM_END,
+            request_id=1,
+            payload={"status": "completed", "notices": ["Memory consolidated"]},
+        ),
+    ])
+    combined = "".join(client.stream_turn("hi"))
+    assert "done" in combined
+    assert "[Notice: Memory consolidated]" in combined
