@@ -631,7 +631,7 @@ from caelus.win32_types import configure_advapi32, configure_kernel32
 
         if kernel32 and self._p_sd:
             try:
-                kernel32.LocalFree(self._p_sd)
+                kernel32.LocalFree(ctypes.cast(self._p_sd, wintypes.HANDLE))
             except Exception:
                 pass
             self._p_sd = None
