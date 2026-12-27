@@ -42,6 +42,7 @@ from caelus.protocols import CaelusError
 from caelus.security.approval_manager import ApprovalRequest, ApprovalResponse
 from caelus.security.audit_ledger import sanitize_audit_arguments
 from caelus.security.log_scrubber import scrub_secrets_from_string
+from caelus.win32_types import configure_advapi32, configure_kernel32
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,7 @@ PIPE_READMODE_BYTE = 0x00000000
 PIPE_WAIT = 0x00000000
 PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
 PIPE_UNLIMITED_INSTANCES = 255
-INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 ERROR_PIPE_CONNECTED = 535
 ERROR_IO_PENDING = 997
 ERROR_BROKEN_PIPE = 109
@@ -75,7 +76,7 @@ INFINITE = 0xFFFFFFFF
 class SECURITY_ATTRIBUTES(ctypes.Structure):
     _fields_ = [
         ("nLength", wintypes.DWORD),
-        ("lpSecurityDescriptor", ctypes.c_void_p),
+        ("lpSecurityDescriptor", wintypes.LPVOID),
         ("bInheritHandle", wintypes.BOOL),
     ]
 
@@ -93,6 +94,8 @@ class OVERLAPPED(ctypes.Structure):
 if sys.platform == "win32":
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    configure_kernel32(kernel32, security_attributes=SECURITY_ATTRIBUTES, overlapped=OVERLAPPED)
+    configure_advapi32(advapi32)
 
     kernel32.CreateNamedPipeW.argtypes = [
         wintypes.LPCWSTR,
@@ -106,7 +109,7 @@ if sys.platform == "win32":
     ]
     kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
 
-    kernel32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.POINTER(OVERLAPPED)]
     kernel32.ConnectNamedPipe.restype = wintypes.BOOL
 
     kernel32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
@@ -115,7 +118,7 @@ if sys.platform == "win32":
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
 
-    kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateEventW.argtypes = [ctypes.POINTER(SECURITY_ATTRIBUTES), wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateEventW.restype = wintypes.HANDLE
 
     kernel32.SetEvent.argtypes = [wintypes.HANDLE]
@@ -126,7 +129,7 @@ if sys.platform == "win32":
 
     kernel32.ReadFile.argtypes = [
         wintypes.HANDLE,
-        ctypes.c_void_p,
+        wintypes.LPVOID,
         wintypes.DWORD,
         ctypes.POINTER(wintypes.DWORD),
         ctypes.POINTER(OVERLAPPED),
@@ -135,7 +138,7 @@ if sys.platform == "win32":
 
     kernel32.WriteFile.argtypes = [
         wintypes.HANDLE,
-        ctypes.c_void_p,
+        wintypes.LPVOID,
         wintypes.DWORD,
         ctypes.POINTER(wintypes.DWORD),
         ctypes.POINTER(OVERLAPPED),
@@ -164,7 +167,7 @@ if sys.platform == "win32":
     advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
         wintypes.LPCWSTR,
         wintypes.DWORD,
-        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.LPVOID),
         ctypes.POINTER(wintypes.ULONG),
     ]
     advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
@@ -305,7 +308,7 @@ class NamedPipeServer:
         self._pending_approvals: Dict[str, Tuple[asyncio.Future[Dict[str, Any]], Optional[Any], str]] = {}
         self._active_turns: Dict[str, Any] = {}
         self._lock = threading.Lock()
-        self._p_sd: Optional[ctypes.c_void_p] = None
+        self._p_sd: Optional[wintypes.LPVOID] = None
         self._sa: Optional[SECURITY_ATTRIBUTES] = None
         self._init_security_descriptor()
         self._register_approval_handler()
@@ -424,6 +427,7 @@ class NamedPipeServer:
 
         timeout_sec = max(1, int(round((request.expires_at - time.time()) if request.expires_at else 30)))
         from caelus.security.log_scrubber import scrub_secrets_from_string
+from caelus.win32_types import configure_advapi32, configure_kernel32
         explanation = scrub_secrets_from_string(
             request.reason or f"Tool '{request.tool_name}' requires interactive approval."
         )
@@ -542,7 +546,7 @@ class NamedPipeServer:
         if advapi32 is None:
             return
 
-        p_sd = ctypes.c_void_p()
+        p_sd = wintypes.LPVOID()
         sddl = f"D:(D;;GA;;;AN)(A;;GRGW;;;{self.user_sid})"
         # SDDL_REVISION_1 = 1
         res = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(p_sd), None)
@@ -1061,6 +1065,7 @@ class NamedPipeServer:
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
                 except Exception as exc:
                     from caelus.security.log_scrubber import scrub_secrets_from_string
+from caelus.win32_types import configure_advapi32, configure_kernel32
                     resp_payload = {
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -1131,6 +1136,7 @@ class NamedPipeServer:
                 payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
             except Exception as exc:
                 from caelus.security.log_scrubber import scrub_secrets_from_string
+from caelus.win32_types import configure_advapi32, configure_kernel32
                 payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": scrub_secrets_from_string(str(exc))}}
             self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=payload))
 
@@ -1147,6 +1153,7 @@ class NamedPipeServer:
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
                 except Exception as exc:
                     from caelus.security.log_scrubber import scrub_secrets_from_string
+from caelus.win32_types import configure_advapi32, configure_kernel32
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": scrub_secrets_from_string(str(exc))}}
                 self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=resp_payload))
 
@@ -1191,6 +1198,7 @@ class NamedPipeServer:
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "result": res}
                 except Exception as exc:
                     from caelus.security.log_scrubber import scrub_secrets_from_string
+from caelus.win32_types import configure_advapi32, configure_kernel32
                     resp_payload = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": scrub_secrets_from_string(str(exc))}}
                 self._write_frame(stream, Frame(frame_type=FrameType.RESPONSE, request_id=req_id, payload=resp_payload))
 
