@@ -49,6 +49,7 @@ from caelus.security.audit_ledger import AuditIntegrityError, AuditLedger
 from caelus.security.firewall import ExecutionFirewall
 from caelus.telemetry import LatencyTelemetry, scrub_telemetry_metadata
 from caelus.types import ChatMessage, Role
+from caelus.win32_types import configure_advapi32, configure_kernel32, configure_user32
 
 logger = logging.getLogger(__name__)
 _MAX_SESSION_SNAPSHOTS = 64
@@ -160,6 +161,7 @@ def _get_cursor_position_or_center() -> Tuple[int, int]:
                 _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
 
             user32 = ctypes.WinDLL("user32", use_last_error=True)
+            configure_user32(user32)
             user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
             user32.GetCursorPos.restype = wintypes.BOOL
             pt = _POINT()
@@ -245,17 +247,19 @@ def get_user_sid() -> str:
     if sys.platform == "win32":
         try:
             advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+            configure_advapi32(advapi32)
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            configure_kernel32(kernel32)
+            kernel32.GetCurrentProcess.restype = wintypes.LPVOID
 
             class SID_AND_ATTRIBUTES(ctypes.Structure):
-                _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+                _fields_ = [("Sid", wintypes.LPVOID), ("Attributes", wintypes.DWORD)]
 
             class TOKEN_USER(ctypes.Structure):
                 _fields_ = [("User", SID_AND_ATTRIBUTES)]
 
             advapi32.OpenProcessToken.argtypes = [
-                ctypes.c_void_p,
+                wintypes.LPVOID,
                 wintypes.DWORD,
                 ctypes.POINTER(wintypes.HANDLE),
             ]
@@ -272,7 +276,7 @@ def get_user_sid() -> str:
                         token_user = ctypes.cast(buf, ctypes.POINTER(TOKEN_USER)).contents
                         p_str = wintypes.LPWSTR()
                         advapi32.ConvertSidToStringSidW.argtypes = [
-                            ctypes.c_void_p,
+                            wintypes.LPVOID,
                             ctypes.POINTER(wintypes.LPWSTR),
                         ]
                         advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
@@ -311,6 +315,7 @@ def acquire_instance_mutex(user_sid: str) -> Tuple[Any, bool]:
         return (None, True)
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    configure_kernel32(kernel32)
     kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
 
@@ -342,6 +347,7 @@ def release_instance_mutex(hMutex: Any) -> None:
     if sys.platform == "win32" and hMutex and hMutex != -1:
         try:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            configure_kernel32(kernel32)
             kernel32.ReleaseMutex(hMutex)
             kernel32.CloseHandle(hMutex)
         except Exception:
@@ -1291,9 +1297,10 @@ class CaelusCoreService:
         if sys.platform == "win32":
             try:
                 user32 = ctypes.WinDLL("user32", use_last_error=True)
+                configure_user32(user32)
                 # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4 (void*)
                 if hasattr(user32, "SetProcessDpiAwarenessContext"):
-                    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+                    user32.SetProcessDpiAwarenessContext(wintypes.HANDLE(-4))
                 else:
                     shcore = ctypes.WinDLL("shcore", use_last_error=True)
                     shcore.SetProcessDpiAwareness(2)
