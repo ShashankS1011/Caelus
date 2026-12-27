@@ -11,6 +11,7 @@ import ctypes
 from ctypes import wintypes
 
 from caelus.protocols import CaelusError
+from caelus.win32_types import configure_kernel32
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ FILE_ATTRIBUTE_DIRECTORY = 0x00000010
 FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 FILE_DISPOSITION_INFO_CLASS = 4
-INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 FILE_NAME_NORMALIZED = 0x0
 VOLUME_NAME_DOS = 0x0
 
@@ -61,7 +62,7 @@ class WIN32_FIND_DATAW(ctypes.Structure):
 
 
 if sys.platform == "win32":
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = configure_kernel32(ctypes.WinDLL("kernel32", use_last_error=True))
     kernel32.GetFullPathNameW.argtypes = [
         wintypes.LPCWSTR,
         wintypes.DWORD,
@@ -107,7 +108,7 @@ if sys.platform == "win32":
     kernel32.SetFileInformationByHandle.argtypes = [
         wintypes.HANDLE,
         ctypes.c_int,
-        ctypes.c_void_p,
+        wintypes.LPVOID,
         wintypes.DWORD,
     ]
     kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
