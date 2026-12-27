@@ -1114,6 +1114,7 @@ export default function App() {
           call_id?: string;
           status?: string;
           notice?: boolean;
+          notices?: string[];
           summary?: string;
           duration_ms?: number | null;
           is_cached?: boolean;
@@ -1143,7 +1144,13 @@ export default function App() {
             if (p.notice && !collectedNotices.includes(p.status)) {
               collectedNotices.push(p.status);
             }
-          } else if (p.event === "model_loading") {
+          } else if (p.event === "turn_completed" && Array.isArray(p.notices)) {
+          for (const notice of p.notices) {
+            if (notice && !collectedNotices.includes(notice)) {
+              collectedNotices.push(notice);
+            }
+          }
+        } else if (p.event === "model_loading") {
             setStreamingStatus((p as { message?: string }).message || "Waking up the local model...");
             setLoadingModel((p as { model?: string }).model || "");
           } else if (p.event === "cancelled") {
