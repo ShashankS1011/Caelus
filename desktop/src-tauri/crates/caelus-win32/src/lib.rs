@@ -1273,19 +1273,23 @@ mod win32 {
             if let Some(h) = stdin_writer {
                 let _ = h.join();
             }
-            let _ = out_thread.join();
-            let _ = err_thread.join();
+            let (stdout, out_truncated) = out_thread.join().unwrap_or_default();
+            let (mut stderr, err_truncated) = err_thread.join().unwrap_or_default();
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(&format!(
+                "Command execution timed out after {:.1} seconds.",
+                wait_ms as f64 / 1000.0
+            ));
             return SandboxResult {
                 ok: true,
                 exit_code: -1,
-                stdout: String::new(),
-                stderr: format!(
-                    "Command execution timed out after {:.1} seconds.",
-                    wait_ms as f64 / 1000.0
-                ),
+                stdout,
+                stderr,
                 duration_ms,
                 timed_out: true,
-                truncated: false,
+                truncated: out_truncated || err_truncated,
                 restricted_token: use_restricted,
                 error: None,
             };
@@ -1316,19 +1320,23 @@ mod win32 {
             if let Some(h) = stdin_writer {
                 let _ = h.join();
             }
-            let _ = out_thread.join();
-            let _ = err_thread.join();
+            let (stdout, out_truncated) = out_thread.join().unwrap_or_default();
+            let (mut stderr, err_truncated) = err_thread.join().unwrap_or_default();
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(&format!(
+                "Command execution timed out after {:.1} seconds.",
+                wait_ms as f64 / 1000.0
+            ));
             return SandboxResult {
                 ok: true,
                 exit_code: -1,
-                stdout: String::new(),
-                stderr: format!(
-                    "Command execution timed out after {:.1} seconds.",
-                    wait_ms as f64 / 1000.0
-                ),
+                stdout,
+                stderr,
                 duration_ms,
                 timed_out: true,
-                truncated: false,
+                truncated: out_truncated || err_truncated,
                 restricted_token: use_restricted,
                 error: None,
             };
@@ -1545,5 +1553,34 @@ mod tests {
         assert!(res.ok);
         assert!(res.timed_out, "Profile B grandchild should trigger timeout");
         assert!(t0.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn test_sandbox_timeout_preserves_partial_stdout_and_stderr() {
+        let Some((py_exe, py_env)) = find_python_for_test() else {
+            return;
+        };
+        let req = SandboxRequest {
+            executable: py_exe.clone(),
+            args: vec![
+                "-c".into(),
+                "import sys, time; print('partial_stdout', flush=True); print('partial_stderr', file=sys.stderr, flush=True); time.sleep(10)".into(),
+            ],
+            cwd: None,
+            env: py_env,
+            stdin_input: None,
+            profile: SandboxProfile::ProfileBBuild,
+            timeout_ms: 2_000,
+            max_output_bytes: 8,
+        };
+        let t0 = Instant::now();
+        let res = run_sandboxed_process(&req);
+        assert!(res.ok, "error: {:?}", res.error);
+        assert!(res.timed_out, "sleeping child should trigger timeout");
+        assert!(res.stdout.contains("partial_"), "stdout: {:?}", res.stdout);
+        assert!(res.stderr.contains("partial_"), "stderr: {:?}", res.stderr);
+        assert!(res.stderr.contains("timed out"), "stderr: {:?}", res.stderr);
+        assert!(res.truncated, "output over the cap should set truncated");
+        assert!(t0.elapsed() < Duration::from_secs(5));
     }
 }
