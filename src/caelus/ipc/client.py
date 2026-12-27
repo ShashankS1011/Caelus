@@ -501,6 +501,11 @@ class NamedPipeClient:
                     yield data
 
             elif frame.frame_type == FrameType.STREAM_END:
+                end_data = frame.payload_json() or {}
+                if isinstance(end_data, dict):
+                    for notice in end_data.get("notices") or []:
+                        if notice:
+                            yield f"\n[Notice: {notice}]\n"
                 break
 
             elif frame.frame_type == FrameType.ERROR:
