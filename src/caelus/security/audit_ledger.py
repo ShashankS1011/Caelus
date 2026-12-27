@@ -29,6 +29,7 @@ except Exception:
 
 from caelus.protocols import CaelusError
 from caelus.security.tool_registry import PermissionTier
+from caelus.win32_types import configure_crypt32, configure_kernel32
 
 _active_ledgers = weakref.WeakSet()
 
@@ -62,7 +63,7 @@ def _dpapi_protect(data: bytes) -> bytes:
     data_out = _DATA_BLOB()
 
     # dwFlags = 1: CRYPTPROTECT_UI_FORBIDDEN
-    res = ctypes.windll.crypt32.CryptProtectData(
+    res = configure_crypt32(ctypes.WinDLL("crypt32", use_last_error=True), _DATA_BLOB).CryptProtectData(
         ctypes.byref(data_in),
         "caelus_master_key",
         None,
@@ -76,7 +77,7 @@ def _dpapi_protect(data: bytes) -> bytes:
     try:
         return ctypes.string_at(data_out.pbData, data_out.cbData)
     finally:
-        ctypes.windll.kernel32.LocalFree(data_out.pbData)
+        configure_kernel32(ctypes.WinDLL("kernel32", use_last_error=True)).LocalFree(ctypes.cast(data_out.pbData, wintypes.HANDLE))
 
 
 def _dpapi_unprotect(data: bytes) -> bytes:
@@ -90,7 +91,7 @@ def _dpapi_unprotect(data: bytes) -> bytes:
     data_out = _DATA_BLOB()
 
     # dwFlags = 1: CRYPTPROTECT_UI_FORBIDDEN
-    res = ctypes.windll.crypt32.CryptUnprotectData(
+    res = configure_crypt32(ctypes.WinDLL("crypt32", use_last_error=True), _DATA_BLOB).CryptUnprotectData(
         ctypes.byref(data_in),
         None,
         None,
@@ -104,7 +105,7 @@ def _dpapi_unprotect(data: bytes) -> bytes:
     try:
         return ctypes.string_at(data_out.pbData, data_out.cbData)
     finally:
-        ctypes.windll.kernel32.LocalFree(data_out.pbData)
+        configure_kernel32(ctypes.WinDLL("kernel32", use_last_error=True)).LocalFree(ctypes.cast(data_out.pbData, wintypes.HANDLE))
 
 SENSITIVE_KEY_SUBSTRINGS = (
     "password",
