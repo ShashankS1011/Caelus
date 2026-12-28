@@ -147,7 +147,7 @@ def configure_kernel32(
         _set_signature(kernel32, name, argtypes, restype)
     if startup_info is not None and process_information is not None:
         configure_create_process(
-            kernel32.CreateProcessW,
+            kernel32,
             startup_info=startup_info,
             process_information=process_information,
             security_attributes=security_attributes,
@@ -156,16 +156,17 @@ def configure_kernel32(
 
 
 def configure_create_process(
-    create_process: Any,
+    kernel32: Any,
     *,
     startup_info: Any,
     process_information: Any,
     security_attributes: Any = SECURITY_ATTRIBUTES,
 ) -> Any:
-    """Apply the typed CreateProcessW signature to a function object."""
+    """Apply the typed CreateProcessW signature on kernel32."""
     security_pointer = ctypes.POINTER(security_attributes)
     _set_signature(
-        create_process,
+        kernel32,
+        "CreateProcessW",
         [
             wintypes.LPCWSTR,
             wintypes.LPWSTR,
@@ -180,7 +181,7 @@ def configure_create_process(
         ],
         wintypes.BOOL,
     )
-    return create_process
+    return kernel32
 
 
 def configure_advapi32(
