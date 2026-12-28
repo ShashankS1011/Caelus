@@ -28,7 +28,17 @@ try:
 except Exception:
     pass
 
+_MAX_CAPTURE_BYTES = 8 * 1024 * 1024
+_MAX_QUEUE_CHUNKS = 4096
 _active_captures = weakref.WeakSet()
+
+
+def _put_queue_drop(queue: asyncio.Queue, item: Any) -> None:
+    """Enqueues an item on an event-loop queue without raising when full."""
+    try:
+        queue.put_nowait(item)
+    except asyncio.QueueFull:
+        pass
 
 
 def _cleanup_all_captures() -> None:
@@ -80,8 +90,11 @@ class PushToTalkCapture(AudioCapture):
         self.pre_buffer_blocks = max(1, math.ceil((pre_buffer_ms / 1000.0) * sample_rate / block_size))
         self._ring_buffer: collections.deque = collections.deque(maxlen=self.pre_buffer_blocks)
         self._stream = None
+        self._stream_gen: int = 0
         self._recording = False
         self._chunks: List[bytes] = []
+        self._buffered_bytes: int = 0
+        self._consumer_active: bool = False
         self._lock = threading.RLock()
         self.vad = vad
         self.on_level = on_level
@@ -98,13 +111,12 @@ class PushToTalkCapture(AudioCapture):
             except Exception as e:
                 logger.debug("Initial background audio stream deferred: %s", e)
 
-    def _start_stream(self) -> None:
-        """Starts audio input stream for speech capture."""
-        if self._stream is not None:
-            return
+    def _open_and_start_stream(self) -> Any:
+        """Creates and starts a PortAudio InputStream strictly outside self._lock."""
+        stream = None
         try:
             import sounddevice as sd
-            self._stream = sd.InputStream(
+            stream = sd.InputStream(
                 samplerate=self.sample_rate,
                 channels=1,
                 dtype="int16",
@@ -112,10 +124,27 @@ class PushToTalkCapture(AudioCapture):
                 device=self.device,
                 callback=self._audio_callback,
             )
-            self._stream.start()
+            stream.start()
+            return stream
         except Exception as e:
-            self._stream = None
+            self._close_stream_unlocked(stream)
             raise AudioDeviceError(f"Failed to start audio recording: {e}") from e
+
+    def _start_stream(self) -> None:
+        """Starts audio input stream for speech capture without holding self._lock."""
+        with self._lock:
+            if self._stream is not None:
+                return
+            gen = self._stream_gen
+        new_stream = self._open_and_start_stream()
+        stale = None
+        with self._lock:
+            if self._stream is None and self._stream_gen == gen:
+                self._stream = new_stream
+            else:
+                stale = new_stream
+        if stale is not None:
+            self._close_stream_unlocked(stale)
 
     def _detach_stream_locked(self) -> Optional[Any]:
         """Detaches and returns the active stream handle while holding self._lock."""
@@ -140,41 +169,60 @@ class PushToTalkCapture(AudioCapture):
         """Stops and closes the underlying audio input stream while holding self._lock."""
         self._close_stream_unlocked(self._detach_stream_locked())
 
+    @staticmethod
+    def _enqueue_to_loop(
+        queue: Optional[asyncio.Queue],
+        loop: Optional[asyncio.AbstractEventLoop],
+        item: Any,
+    ) -> None:
+        """Dispatches an item to an asyncio queue outside self._lock."""
+        if queue is None or loop is None:
+            return
+        try:
+            if loop.is_closed():
+                return
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                _put_queue_drop(queue, item)
+            else:
+                loop.call_soon_threadsafe(_put_queue_drop, queue, item)
+        except (RuntimeError, asyncio.QueueFull):
+            pass
+
     def _audio_callback(self, indata, frames, time_info, status):
         """Low-level sounddevice C callback; buffers audio chunks and maintains pre-buffer."""
         data_bytes = indata.tobytes() if hasattr(indata, "tobytes") else bytes(indata)
+        level_cb = None
+        q = None
+        loop = None
         with self._lock:
             if self._recording:
-                self._chunks.append(data_bytes)
+                if self._buffered_bytes + len(data_bytes) <= _MAX_CAPTURE_BYTES:
+                    self._chunks.append(data_bytes)
+                    self._buffered_bytes += len(data_bytes)
                 self._level_tick += 1
                 if self.on_level is not None and (self._level_tick % 3 == 0):
-                    try:
-                        if np is not None:
-                            arr = np.frombuffer(data_bytes, dtype=np.int16)
-                            rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2))) if arr.size else 0.0
-                        else:
-                            rms = 0.0
-                        norm_lvl = min(1.0, rms / 4000.0)
-                        self.on_level(norm_lvl)
-                    except Exception:
-                        pass
-                if self._chunk_queue is not None and self._loop is not None:
-                    try:
-                        if not self._loop.is_closed():
-                            try:
-                                running = asyncio.get_running_loop()
-                            except RuntimeError:
-                                running = None
-                            if running is self._loop:
-                                self._chunk_queue.put_nowait(data_bytes)
-                            else:
-                                self._loop.call_soon_threadsafe(
-                                    self._chunk_queue.put_nowait, data_bytes
-                                )
-                    except (RuntimeError, asyncio.QueueFull):
-                        pass
+                    level_cb = self.on_level
+                q = self._chunk_queue
+                loop = self._loop
             else:
                 self._ring_buffer.append(data_bytes)
+
+        if level_cb is not None:
+            try:
+                if np is not None:
+                    arr = np.frombuffer(data_bytes, dtype=np.int16)
+                    rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2))) if arr.size else 0.0
+                else:
+                    rms = 0.0
+                norm_lvl = min(1.0, rms / 4000.0)
+                level_cb(norm_lvl)
+            except Exception:
+                pass
+        self._enqueue_to_loop(q, loop, data_bytes)
 
     def start_recording(self) -> None:
         """Opens microphone stream on demand and begins buffering audio for the current utterance."""
@@ -183,15 +231,33 @@ class PushToTalkCapture(AudioCapture):
                 return
             # Prepend the pre-speech ring buffer so initial consonants are preserved
             self._chunks = list(self._ring_buffer)
+            self._buffered_bytes = sum(len(c) for c in self._chunks)
             self._recording = True
+            self._level_tick = 0
+            need_stream = self._stream is None
+            gen = self._stream_gen
 
-            if self._stream is None:
-                try:
-                    self._start_stream()
-                except Exception:
+        if not need_stream:
+            return
+
+        try:
+            new_stream = self._open_and_start_stream()
+        except Exception:
+            with self._lock:
+                if self._stream_gen == gen:
                     self._recording = False
                     self._chunks.clear()
-                    raise
+                    self._buffered_bytes = 0
+            raise
+
+        stale = None
+        with self._lock:
+            if self._recording and self._stream is None and self._stream_gen == gen:
+                self._stream = new_stream
+            else:
+                stale = new_stream
+        if stale is not None:
+            self._close_stream_unlocked(stale)
 
     def start(self) -> None:
         """Alias for start_recording."""
@@ -201,31 +267,19 @@ class PushToTalkCapture(AudioCapture):
         """Stops recording mode, physically closes the microphone stream, purges ring buffer, and returns audio bytes."""
         with self._lock:
             self._recording = False
+            self._stream_gen += 1
             q = self._chunk_queue
             loop = self._loop
             self._chunk_queue = None
             self._loop = None
             result = b"".join(self._chunks)
             self._chunks.clear()
+            self._buffered_bytes = 0
             self._ring_buffer.clear()
             stream = self._detach_stream_locked()
 
         self._close_stream_unlocked(stream)
-
-        if q is not None and loop is not None:
-            try:
-                if not loop.is_closed():
-                    try:
-                        running = asyncio.get_running_loop()
-                    except RuntimeError:
-                        running = None
-                    if running is loop:
-                        q.put_nowait(None)
-                    else:
-                        loop.call_soon_threadsafe(q.put_nowait, None)
-            except (RuntimeError, asyncio.QueueFull):
-                pass
-
+        self._enqueue_to_loop(q, loop, None)
         return result
 
     def stop(self) -> bytes:
@@ -240,58 +294,36 @@ class PushToTalkCapture(AudioCapture):
         """Aborts recording, closes microphone stream, and purges all audio buffers."""
         with self._lock:
             self._recording = False
+            self._stream_gen += 1
             q = self._chunk_queue
             loop = self._loop
             self._chunk_queue = None
             self._loop = None
             self._chunks.clear()
+            self._buffered_bytes = 0
             self._ring_buffer.clear()
             stream = self._detach_stream_locked()
 
         self._close_stream_unlocked(stream)
-
-        if q is not None and loop is not None:
-            try:
-                if not loop.is_closed():
-                    try:
-                        running = asyncio.get_running_loop()
-                    except RuntimeError:
-                        running = None
-                    if running is loop:
-                        q.put_nowait(None)
-                    else:
-                        loop.call_soon_threadsafe(q.put_nowait, None)
-            except (RuntimeError, asyncio.QueueFull):
-                pass
+        self._enqueue_to_loop(q, loop, None)
 
     def close(self) -> None:
         """Stops and closes the microphone stream, clears buffers, and deregisters capture."""
         with self._lock:
             _active_captures.discard(self)
             self._recording = False
+            self._stream_gen += 1
             q = self._chunk_queue
             loop = self._loop
             self._chunk_queue = None
             self._loop = None
             self._chunks.clear()
+            self._buffered_bytes = 0
             self._ring_buffer.clear()
             stream = self._detach_stream_locked()
 
         self._close_stream_unlocked(stream)
-
-        if q is not None and loop is not None:
-            try:
-                if not loop.is_closed():
-                    try:
-                        running = asyncio.get_running_loop()
-                    except RuntimeError:
-                        running = None
-                    if running is loop:
-                        q.put_nowait(None)
-                    else:
-                        loop.call_soon_threadsafe(q.put_nowait, None)
-            except (RuntimeError, asyncio.QueueFull):
-                pass
+        self._enqueue_to_loop(q, loop, None)
 
     def __enter__(self) -> "PushToTalkCapture":
         return self
@@ -315,17 +347,38 @@ class PushToTalkCapture(AudioCapture):
         """Returns True if audio capture is active."""
         return self._recording
 
+    def _acquire_and_start_consumer(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue:
+        """Reserves the single consumer slot, starts capture outside self._lock, and binds a bounded queue."""
+        chunk_queue: asyncio.Queue = asyncio.Queue(maxsize=_MAX_QUEUE_CHUNKS)
+        with self._lock:
+            if self._consumer_active or self._chunk_queue is not None:
+                raise RuntimeError("An audio capture consumer is already active.")
+            self._consumer_active = True
+
+        try:
+            self.start()
+        except BaseException:
+            with self._lock:
+                self._consumer_active = False
+            raise
+
+        with self._lock:
+            if not self._recording:
+                _put_queue_drop(chunk_queue, None)
+            else:
+                for chunk in self._chunks:
+                    try:
+                        chunk_queue.put_nowait(chunk)
+                    except asyncio.QueueFull:
+                        break
+                self._chunk_queue = chunk_queue
+                self._loop = loop
+        return chunk_queue
+
     async def stream_chunks(self) -> AsyncIterator[bytes]:
         """Streams audio chunks in real-time as an async generator."""
         loop = asyncio.get_running_loop()
-        chunk_queue: asyncio.Queue = asyncio.Queue()
-
-        with self._lock:
-            self.start()
-            for chunk in self._chunks:
-                chunk_queue.put_nowait(chunk)
-            self._chunk_queue = chunk_queue
-            self._loop = loop
+        chunk_queue = self._acquire_and_start_consumer(loop)
 
         try:
             while self._recording:
@@ -338,6 +391,7 @@ class PushToTalkCapture(AudioCapture):
                 if self._chunk_queue is chunk_queue:
                     self._chunk_queue = None
                     self._loop = None
+                self._consumer_active = False
 
     async def record_utterance(
         self,
@@ -354,14 +408,7 @@ class PushToTalkCapture(AudioCapture):
         active_vad.reset()
 
         loop = asyncio.get_running_loop()
-        chunk_queue: asyncio.Queue = asyncio.Queue()
-
-        with self._lock:
-            self.start()
-            for chunk in self._chunks:
-                chunk_queue.put_nowait(chunk)
-            self._chunk_queue = chunk_queue
-            self._loop = loop
+        chunk_queue = self._acquire_and_start_consumer(loop)
 
         start_time = loop.time()
         speech_started = False
@@ -420,3 +467,4 @@ class PushToTalkCapture(AudioCapture):
                 if self._chunk_queue is chunk_queue:
                     self._chunk_queue = None
                     self._loop = None
+                self._consumer_active = False

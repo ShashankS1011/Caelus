@@ -67,9 +67,9 @@ def list_available_voices_info(cfg: Optional[CaelusConfig] = None) -> Dict[str, 
         import numpy as np
         vpath = _find_kokoro_voices_path(getattr(active_cfg.speech, "tts_voices_path", None))
         if vpath and vpath.is_file():
-            data = np.load(str(vpath), allow_pickle=False)
-            for name in sorted(data.files):
-                kokoro_voices.append({"id": name, "name": name, "engine": "kokoro"})
+            with np.load(str(vpath), allow_pickle=False) as data:
+                for name in sorted(data.files):
+                    kokoro_voices.append({"id": name, "name": name, "engine": "kokoro"})
     except Exception as exc:
         errors.append(f"kokoro_voices: {exc}")
 
@@ -90,16 +90,23 @@ def list_available_voices_info(cfg: Optional[CaelusConfig] = None) -> Dict[str, 
         try:
             import json
             import subprocess
+            import sys
             ps_cmd = (
                 "Add-Type -AssemblyName System.Speech; "
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
                 "@($s.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name }) | ConvertTo-Json -Compress"
             )
+            run_kwargs: Dict[str, Any] = {
+                "stderr": subprocess.DEVNULL,
+                "stdin": subprocess.DEVNULL,
+                "text": True,
+                "timeout": 5.0,
+            }
+            if sys.platform == "win32":
+                run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             out = subprocess.check_output(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=5.0,
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                **run_kwargs,
             ).strip()
             if out:
                 names = json.loads(out)

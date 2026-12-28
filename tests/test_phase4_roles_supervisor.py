@@ -25,7 +25,7 @@ from caelus.companions import (
     get_specialist_role,
 )
 from caelus.config import CaelusConfig, CompanionConfig, MemoryConfig, ObsidianConfig
-from caelus.core.service import CaelusCoreService
+from caelus.core.service import CaelusCoreService, get_user_sid
 from caelus.gateway.router import ModelGateway, RoutingPolicy
 from caelus.ipc.client import NamedPipeClient
 from caelus.ipc.server import NamedPipeServer
@@ -306,7 +306,7 @@ def test_ipc_role_and_delegation_roundtrip(tmp_path: Path):
     cfg = _isolated_cfg(tmp_path)
     provider = _RecordingProvider(reply="IPC specialist verified.")
     gw = ModelGateway(ollama_provider=provider, policy=RoutingPolicy.LOCAL_ONLY)
-    core = CaelusCoreService(cfg=cfg, gateway=gw, user_sid="test-sid-p4-ipc", enforce_mutex=False)
+    core = CaelusCoreService(cfg=cfg, gateway=gw, user_sid=get_user_sid(), enforce_mutex=False)
     asyncio.run(core.start())
 
     pipe_name = r"\\.\pipe\test-caelus-phase4-roles"
@@ -367,7 +367,7 @@ def test_ipc_ui_wiring_rpcs(tmp_path: Path):
     cfg = _isolated_cfg(tmp_path)
     provider = _RecordingProvider(reply="UI RPCs verified.")
     gw = ModelGateway(ollama_provider=provider, policy=RoutingPolicy.LOCAL_ONLY)
-    core = CaelusCoreService(cfg=cfg, gateway=gw, user_sid="test-sid-p4-ui-rpc", enforce_mutex=False)
+    core = CaelusCoreService(cfg=cfg, gateway=gw, user_sid=get_user_sid(), enforce_mutex=False)
     asyncio.run(core.start())
 
     pipe_name = r"\\.\pipe\test-caelus-phase4-ui-rpcs"

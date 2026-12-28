@@ -44,7 +44,7 @@ def test_rust_named_pipe_client_roundtrip_with_core_service(tmp_path):
     )
     core._running = True
 
-    server = NamedPipeServer(core_service=core, pipe_name=pipe_name, user_sid="test-local-ipc")
+    server = NamedPipeServer(core_service=core, pipe_name=pipe_name, user_sid=user_sid)
     server.start()
 
     try:

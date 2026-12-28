@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import secrets
 import time
@@ -14,7 +15,9 @@ import httpx
 
 from caelus.config import MessagingBridgeConfig
 from caelus.security.approval_manager import ApprovalRequest, ApprovalResponse
+from caelus.security.audit_ledger import sanitize_audit_arguments
 from caelus.security.log_scrubber import scrub_secrets_from_string
+from caelus.types import PermissionTier
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +35,47 @@ def load_telegram_bot_token() -> Optional[str]:
         return None
     except Exception:
         return None
+
+
+def _is_tier3_request(req: Any) -> bool:
+    """Returns True for Tier-3/high-impact, prohibited, or double-confirmation requests."""
+    if bool(getattr(req, "requires_double_confirmation", False)):
+        return True
+    tier = getattr(req, "tier", None)
+    if tier is None:
+        tier = getattr(req, "risk_level", None)
+    if tier is None:
+        return False
+    if tier in (PermissionTier.TIER_3_HIGH_IMPACT, PermissionTier.PROHIBITED):
+        return True
+    tier_val = getattr(tier, "value", tier)
+    if type(tier_val) is int:
+        return tier_val >= 3
+    return str(tier_val).strip().upper() in {
+        "TIER_3_HIGH_IMPACT",
+        "TIER_3_CONFIRMATION",
+        "HIGH_IMPACT",
+        "TIER_3",
+        "PROHIBITED",
+        "TIER_4",
+        "3",
+        "4",
+    }
+
+
+def _format_approval_arguments(arguments: Any, tool_name: str, *, max_chars: int = 500) -> str:
+    """Sanitizes, scrubs, and length-bounds tool arguments for plain-text Telegram prompts."""
+    if arguments is None:
+        return "{}"
+    sanitized = sanitize_audit_arguments(arguments, tool_name=tool_name)
+    try:
+        serialized = json.dumps(sanitized, ensure_ascii=False, sort_keys=True, default=str)
+    except Exception:
+        serialized = str(sanitized)
+    scrubbed = scrub_secrets_from_string(serialized)
+    if len(scrubbed) > max_chars:
+        return scrubbed[: max_chars - 3] + "..."
+    return scrubbed
 
 
 class TelegramBridge:
@@ -106,13 +150,26 @@ class TelegramBridge:
         meta = self._pending_meta.pop(req_id, {})
         if fut is None or fut.done():
             return False
-        approved = action == "approve"
         tier3 = bool(meta.get("requires_double_confirmation", False))
+        if action == "approve" and tier3:
+            fut.set_result(
+                ApprovalResponse(
+                    request_id=req_id,
+                    approved=False,
+                    double_confirmed=False,
+                    reason=(
+                        "Tier-3 / high-impact actions require double confirmation on the "
+                        "desktop app and cannot be approved via Telegram."
+                    ),
+                )
+            )
+            return False
+        approved = action == "approve"
         fut.set_result(
             ApprovalResponse(
                 request_id=req_id,
                 approved=approved,
-                double_confirmed=approved and tier3,
+                double_confirmed=False,
             )
         )
         return True
@@ -147,24 +204,39 @@ class TelegramBridge:
                 reason="Unauthorized Telegram chat_id for approval.",
             )
 
+        is_tier3 = _is_tier3_request(req)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[ApprovalResponse] = loop.create_future()
         self._pending_approvals[req.request_id] = fut
         self._pending_meta[req.request_id] = {
-            "requires_double_confirmation": bool(getattr(req, "requires_double_confirmation", False)),
+            "requires_double_confirmation": is_tier3,
         }
 
         safe_tool = scrub_secrets_from_string(str(req.tool_name or "tool"))
         safe_reason = scrub_secrets_from_string(str(req.reason or "Interactive approval required."))
-        text = f"Approval required for `{safe_tool}`:\n{safe_reason}"[:3800]
-        reply_markup = {
-            "inline_keyboard": [
-                [
-                    {"text": "Approve", "callback_data": self.sign_callback("approve", req.request_id)},
-                    {"text": "Deny", "callback_data": self.sign_callback("deny", req.request_id)},
-                ]
+        safe_args = _format_approval_arguments(getattr(req, "arguments", None), str(req.tool_name or ""))
+        if is_tier3:
+            text = (
+                f"Approval required for {safe_tool}:\n"
+                f"{safe_reason}\n"
+                f"Arguments: {safe_args}\n\n"
+                "Tier-3 / high-impact actions require double confirmation on the desktop app "
+                "and cannot be approved via Telegram."
+            )[:3800]
+            inline_buttons = [
+                {"text": "Deny", "callback_data": self.sign_callback("deny", req.request_id)},
             ]
-        }
+        else:
+            text = (
+                f"Approval required for {safe_tool}:\n"
+                f"{safe_reason}\n"
+                f"Arguments: {safe_args}"
+            )[:3800]
+            inline_buttons = [
+                {"text": "Approve", "callback_data": self.sign_callback("approve", req.request_id)},
+                {"text": "Deny", "callback_data": self.sign_callback("deny", req.request_id)},
+            ]
+        reply_markup = {"inline_keyboard": [inline_buttons]}
         payload = {
             "chat_id": chat_id,
             "text": text,

@@ -319,6 +319,14 @@ class SubagentSupervisor:
                     f"Parent Role: {p_role_canonical.upper()} | Your Role: {t_role_canonical.upper()}\n"
                     f"Execute strictly within your scoped objective and report verifiable findings concisely."
                 )
+                if t_role_canonical == SpecialistRoleId.ARCHITECT.value:
+                    ws_root = getattr(self.firewall, "workspace_root", None)
+                    if ws_root:
+                        sys_prompt += (
+                            f"\nWorkspace root: {ws_root}. "
+                            "If asked to create or write a file or note, use write_file inside this workspace "
+                            "(do not search Obsidian unless explicitly requested)."
+                        )
 
                 user_body = spec.objective.strip()
                 if spec.context_slice and spec.context_slice.strip():
@@ -328,6 +336,40 @@ class SubagentSupervisor:
                     ChatMessage(role=Role.SYSTEM, content=sys_prompt),
                     ChatMessage(role=Role.USER, content=user_body),
                 ]
+
+                child_tools: Optional[List[Any]] = None
+                if self.firewall is not None and hasattr(self.firewall, "get_tool_definitions"):
+                    import inspect
+                    from caelus.companions.roles import cap_tools_for_local_tier
+                    from caelus.security.firewall import classify_tool_intent
+
+                    child_intent = classify_tool_intent(spec.objective, role_id=t_role_canonical)
+                    get_defs = self.firewall.get_tool_definitions
+                    try:
+                        sig_params = inspect.signature(get_defs).parameters
+                        call_kw: Dict[str, Any] = {}
+                        if "session_id" in sig_params:
+                            call_kw["session_id"] = child_session_id
+                        if "role_id" in sig_params:
+                            call_kw["role_id"] = t_role_canonical
+                        if "task_intent" in sig_params:
+                            call_kw["task_intent"] = child_intent
+                        raw_defs = get_defs(**call_kw)
+                    except (TypeError, ValueError):
+                        raw_defs = get_defs()
+                    if isinstance(raw_defs, list):
+                        blocked_recursive = {"run_swarm", "delegate_subtask", "delegate_subtasks"}
+                        filtered_defs = [
+                            t for t in raw_defs
+                            if (t.get("name", "") if isinstance(t, dict) else getattr(t, "name", "")) not in blocked_recursive
+                        ]
+                        if not self._is_cloud_only_gateway():
+                            filtered_defs = cap_tools_for_local_tier(
+                                filtered_defs,
+                                tier="local",
+                                task_intent=child_intent,
+                            )
+                        child_tools = filtered_defs
 
                 orch = AgentOrchestrator(
                     gateway=self.gateway,
@@ -339,12 +381,14 @@ class SubagentSupervisor:
 
                 async def _execute_loop() -> None:
                     nonlocal final_text
-                    async for ev in orch.run_turn(
-                        history,
-                        session_id=child_session_id,
-                        cancellation_token=child_token,
-                        turn_id_prefix=f"sub-{run_id}",
-                    ):
+                    run_turn_kwargs: Dict[str, Any] = {
+                        "session_id": child_session_id,
+                        "cancellation_token": child_token,
+                        "turn_id_prefix": f"sub-{run_id}",
+                    }
+                    if child_tools is not None:
+                        run_turn_kwargs["tools"] = child_tools
+                    async for ev in orch.run_turn(history, **run_turn_kwargs):
                         if isinstance(ev, TokenChunk):
                             reply_chunks.append(ev.text)
                         elif isinstance(ev, ToolExecuted):

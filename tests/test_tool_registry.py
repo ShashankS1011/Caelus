@@ -168,6 +168,8 @@ def test_synchronized_builtin_tools_match_firewall_tiers():
         "browser_close",
         "ocr_screen_region",
         "open_application",
+        "web_search",
+        "run_swarm",
     }
 
     # Verify disjointness

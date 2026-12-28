@@ -242,6 +242,13 @@ class ProactiveEngine:
         rule_id = str(rule.get("id") or "")
         rule_name = str(rule.get("name") or rule_id)
         tier = int(rule.get("permission_tier", 1))
+        tier_map = {
+            1: PermissionTier.TIER_1_READ_ONLY,
+            2: PermissionTier.TIER_2_MUTATION,
+            3: PermissionTier.TIER_3_HIGH_IMPACT,
+            4: PermissionTier.PROHIBITED,
+        }
+        perm_tier = tier_map.get(max(1, min(4, tier)), PermissionTier.TIER_2_MUTATION)
         effective_level = self._effective_autonomy_level(rule)
         context = dict(event_context or {})
         action_spec = dict(rule.get("action_spec") or {})
@@ -254,6 +261,17 @@ class ProactiveEngine:
                 effective_level=effective_level,
                 action_taken="blocked_quarantine",
                 error="Quarantine mode active",
+            )
+
+        if tier >= 4 or perm_tier == PermissionTier.PROHIBITED:
+            return ProactiveEvaluationResult(
+                rule_id=rule_id,
+                triggered=False,
+                effective_level=effective_level,
+                action_taken="denied_prohibited",
+                approval_required=False,
+                approved=False,
+                error="Prohibited proactive rule (tier 4) cannot execute.",
             )
 
         self.task_storage.mark_proactive_rule_triggered(rule_id, now)
@@ -359,18 +377,13 @@ class ProactiveEngine:
             approved = False
             if self.approval_manager is not None:
                 try:
-                    tier_map = {
-                        1: PermissionTier.TIER_1_READ_ONLY,
-                        2: PermissionTier.TIER_2_MUTATION,
-                        3: PermissionTier.TIER_3_HIGH_IMPACT,
-                        4: PermissionTier.PROHIBITED,
-                    }
-                    perm_tier = tier_map.get(max(1, min(4, tier)), PermissionTier.TIER_2_MUTATION)
+                    requires_double = tier == 3 or perm_tier == PermissionTier.TIER_3_HIGH_IMPACT
                     token = await self.approval_manager.request_approval(
                         tool_name=f"proactive.{rule.get('action_type') or 'action'}",
                         arguments={"rule_id": rule_id, "action_spec": action_spec, "context": context},
                         tier=perm_tier,
                         reason=body,
+                        requires_double_confirmation=requires_double,
                     )
                     approved = token is not None
                 except PermissionDeniedError:

@@ -13,8 +13,17 @@ _STOP_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_AFFIRMATIVE_RE = re.compile(r"\b(?:yes|confirm|proceed|approved?|do\s+it|go\s+ahead)\b", re.IGNORECASE)
-_NEGATIVE_RE = re.compile(r"\b(?:no|cancel|stop|deny|abort|don'?t)\b", re.IGNORECASE)
+_AFFIRMATIVE_TOKEN = r"(?:yes|yeah|yep|confirm|approve|approved|proceed|go\s+ahead|do\s+it|affirmative)"
+_AFFIRMATIVE_RE = re.compile(
+    rf"^{_AFFIRMATIVE_TOKEN}(?:\s+{_AFFIRMATIVE_TOKEN})?$",
+    re.IGNORECASE,
+)
+_NEGATIVE_RE = re.compile(
+    r"\b(?:no|nope|nah|not|never|cancel|stop|deny|abort|decline|reject|refuse|"
+    r"wait|hold\s+on|don['’]?t|do\s+not|shouldn['’]?t|wouldn['’]?t|can['’]?t|"
+    r"cannot|won['’]?t|negatory|negative)\b",
+    re.IGNORECASE,
+)
 
 
 class VoiceStopGuard:
@@ -120,7 +129,12 @@ async def spoken_confirm_action(
     reply = listen_fn()
     if asyncio.iscoroutine(reply):
         reply = await reply
-    text = str(reply or "").strip()
-    if not text or _NEGATIVE_RE.search(text):
+    if not isinstance(reply, str):
         return False
-    return bool(_AFFIRMATIVE_RE.search(text))
+    raw = reply.strip()
+    if not raw or "?" in raw or _NEGATIVE_RE.search(raw):
+        return False
+    normalized = re.sub(r"[\s,.;:!]+", " ", raw).strip()
+    if not normalized:
+        return False
+    return bool(_AFFIRMATIVE_RE.fullmatch(normalized))

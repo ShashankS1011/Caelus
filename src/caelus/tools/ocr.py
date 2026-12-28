@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional
 from caelus.security.injection_guard import InjectionClassifier
 
 logger = logging.getLogger(__name__)
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 _WINRT_OCR_PS_SCRIPT = r"""
 param([string]$ImgPath)
@@ -107,6 +108,14 @@ class WindowsOcrEngine:
             tf.write(_WINRT_OCR_BOXES_PS_SCRIPT)
             script_path = Path(tf.name)
         try:
+            run_kwargs: Dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": self.timeout_s,
+                "stdin": subprocess.DEVNULL,
+            }
+            if sys.platform == "win32":
+                run_kwargs["creationflags"] = _CREATE_NO_WINDOW
             proc = subprocess.run(
                 [
                     "powershell.exe",
@@ -119,9 +128,7 @@ class WindowsOcrEngine:
                     "-ImgPath",
                     str(path),
                 ],
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_s,
+                **run_kwargs,
             )
             if proc.returncode != 0 or not (proc.stdout or "").strip():
                 return []
@@ -163,6 +170,14 @@ class WindowsOcrEngine:
             tf.write(_WINRT_OCR_PS_SCRIPT)
             script_path = Path(tf.name)
         try:
+            run_kwargs: Dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": self.timeout_s,
+                "stdin": subprocess.DEVNULL,
+            }
+            if sys.platform == "win32":
+                run_kwargs["creationflags"] = _CREATE_NO_WINDOW
             proc = subprocess.run(
                 [
                     "powershell.exe",
@@ -175,9 +190,7 @@ class WindowsOcrEngine:
                     "-ImgPath",
                     str(image_path),
                 ],
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_s,
+                **run_kwargs,
             )
             if proc.returncode != 0:
                 logger.debug("WinRT OCR exited %d: %s", proc.returncode, proc.stderr.strip())

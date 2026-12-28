@@ -5,7 +5,8 @@ import inspect
 import logging
 import time
 from enum import Enum
-from typing import AsyncIterator, Callable, Dict, List, Optional, Any
+from typing import AsyncIterator, Callable, Dict, List, Optional, Any, Tuple
+from urllib.parse import urlparse
 from caelus.types import ChatMessage, Role, ToolDefinition, ChatChunk, ChatResponse
 from caelus.protocols import (
     ModelProvider,
@@ -30,7 +31,8 @@ from caelus.gateway.openai_compatible_provider import (
 from caelus.gateway.openrouter_provider import OpenRouterProvider
 from caelus.gateway.resource_governor import ResourceGovernor
 from caelus.config import CaelusConfig, get_config
-from caelus.security.egress_dlp import CloudEgressDLP
+from caelus.security.egress_dlp import CloudEgressBlockedError, CloudEgressDLP
+from caelus.security.log_scrubber import scrub_secrets_from_string
 
 
 def build_cloud_provider_from_config(
@@ -85,13 +87,47 @@ def _is_ollama_model_installed(local_model: str, installed: List[str]) -> bool:
     return False
 
 
-_TRUSTED_CLOUD_HOSTS = (
+_TRUSTED_CLOUD_HOSTS = frozenset({
     "openrouter.ai",
     "generativelanguage.googleapis.com",
     "integrate.api.nvidia.com",
     "api.openai.com",
     "api.anthropic.com",
-)
+})
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _sanitize_error_text(err: Any, max_chars: int = 300) -> str:
+    """Scrubs secrets and bounds error text before logging, call-log recording, or surfacing."""
+    compact = " ".join(str(err or "").split())
+    if not compact:
+        return ""
+    scrubbed = scrub_secrets_from_string(compact)
+    if max_chars > 0 and len(scrubbed) > max_chars:
+        return scrubbed[: max_chars - 3] + "..." if max_chars > 3 else scrubbed[:max_chars]
+    return scrubbed
+
+
+def _sanitize_exception_for_propagation(exc: Exception) -> Exception:
+    """Returns exc unchanged if already clean/bounded, otherwise a scrubbed copy of matching type."""
+    raw = str(exc)
+    safe = _sanitize_error_text(raw)
+    if safe == raw:
+        return exc
+    if isinstance(exc, CaelusError):
+        try:
+            kwargs: Dict[str, Any] = {}
+            if hasattr(exc, "provider"):
+                kwargs["provider"] = getattr(exc, "provider")
+            if getattr(exc, "status_code", None) is not None:
+                kwargs["status_code"] = getattr(exc, "status_code")
+            return type(exc)(safe, **kwargs)
+        except TypeError:
+            return CaelusError(safe)
+    if type(exc) in (RuntimeError, ValueError, OSError):
+        return type(exc)(safe)
+    return CaelusError(safe)
 
 
 def _msg_text(msg: ChatMessage) -> str:
@@ -118,13 +154,23 @@ def _is_untrusted_cloud_provider(cloud_prov: Any) -> bool:
     pid = str(getattr(cloud_prov, "provider_id", "") or "").strip().lower()
     if pid == "freellmapi" or "proxy" in pid:
         return True
-    base_url = str(getattr(cloud_prov, "base_url", "") or "").strip().lower()
-    if base_url:
-        if "127.0.0.1" in base_url or "localhost" in base_url:
-            return True
-        if not any(host in base_url for host in _TRUSTED_CLOUD_HOSTS):
-            return True
-    return False
+    raw_url = str(getattr(cloud_prov, "base_url", "") or "")
+    if not raw_url.strip():
+        return True
+    if raw_url != raw_url.strip() or "\\" in raw_url or any(ord(ch) < 32 or ch.isspace() for ch in raw_url):
+        return True
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError:
+        return True
+    if parsed.scheme.lower() != "https":
+        return True
+    if parsed.username is not None or parsed.password is not None:
+        return True
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname or hostname in _LOOPBACK_HOSTS:
+        return True
+    return hostname not in _TRUSTED_CLOUD_HOSTS
 
 
 def _messages_contain_user_data(messages: List[ChatMessage]) -> bool:
@@ -222,7 +268,7 @@ class ModelGateway(ModelProvider):
             "provider": str(provider or "unknown"),
             "model": str(model or ""),
             "status": status,
-            "error": str(error) if error else None,
+            "error": _sanitize_error_text(error) if error else None,
         })
 
     def _resolve_cfg(self) -> CaelusConfig:
@@ -295,13 +341,69 @@ class ModelGateway(ModelProvider):
     ) -> List[ChatMessage]:
         dlp = getattr(self, "egress_dlp", None)
         if dlp is None:
-            return messages
+            return [m.model_copy(deep=True) if hasattr(m, "model_copy") else m for m in messages]
         res = dlp.filter_messages(messages, allow_cloud_vault=allow_cloud_vault, strict_block=strict_block)
         if getattr(res, "blocked", False):
-            raise CaelusError(getattr(res, "block_reason", None) or "Cloud egress blocked by CloudEgressDLP.")
+            raise CloudEgressBlockedError(
+                getattr(res, "block_reason", None) or "Cloud egress blocked by CloudEgressDLP."
+            )
         if res.redacted_count > 0:
             logger.info("CloudEgressDLP redacted %d private vault/memory segment(s).", res.redacted_count)
         return res.sanitized_messages
+
+    def _prepare_and_authorize_cloud_egress(
+        self,
+        cloud_prov: Any,
+        messages: List[ChatMessage],
+        *,
+        allow_cloud_vision: bool = False,
+        allow_cloud_vault: bool = False,
+        strict_block: bool = False,
+        require_api_key: bool = False,
+        raise_on_block: bool = True,
+    ) -> Tuple[Optional[List[ChatMessage]], Optional[str]]:
+        """Unified pre-egress authorization and DLP guard for every cloud dispatch path."""
+        if _messages_have_private_egress(messages):
+            reason = "Private egress content detected; stayed on local model."
+            if raise_on_block:
+                self.last_cloud_fallback_reason = f"Cloud egress blocked: {reason}"
+                raise CloudEgressBlockedError(self.last_cloud_fallback_reason)
+            return None, reason
+
+        if _is_untrusted_cloud_provider(cloud_prov) and _messages_contain_user_data(messages):
+            reason = "Untrusted cloud provider blocked for turn with user data/tool results; stayed on local model."
+            if raise_on_block:
+                self.last_cloud_fallback_reason = f"Cloud egress blocked: {reason}"
+                raise CloudEgressBlockedError(self.last_cloud_fallback_reason)
+            return None, reason
+
+        if require_api_key:
+            requires_key = bool(getattr(cloud_prov, "requires_api_key", True))
+            has_cloud_key = bool(str(getattr(cloud_prov, "api_key", "") or "").strip()) or (not requires_key)
+            if not has_cloud_key:
+                return None, "No cloud provider configured; ran on local model."
+
+        if _messages_contain_image(messages) and not allow_cloud_vision:
+            if raise_on_block:
+                raise CaelusError(
+                    "Cloud vision upload blocked: explicit allow_cloud_vision consent is required before sending screenshots to cloud provider."
+                )
+            return None, "Cloud vision consent not granted; ran on local model."
+
+        try:
+            safe_messages = self._apply_cloud_dlp(
+                messages,
+                allow_cloud_vault=allow_cloud_vault,
+                strict_block=strict_block,
+            )
+        except CloudEgressBlockedError as dlp_exc:
+            reason = _sanitize_error_text(dlp_exc)
+            if raise_on_block:
+                self.last_cloud_fallback_reason = reason
+                raise
+            return None, reason
+
+        return safe_messages, None
 
     def _record_usage(
         self,
@@ -408,11 +510,15 @@ class ModelGateway(ModelProvider):
 
         try:
             if effective_policy == RoutingPolicy.CLOUD_ONLY:
-                if has_images and not allow_cloud_vision:
-                    raise CaelusError(
-                        "Cloud vision upload blocked: explicit allow_cloud_vision consent is required before sending screenshots to OpenRouter."
-                    )
-                safe_messages = self._apply_cloud_dlp(messages, allow_cloud_vault=allow_cloud_vault)
+                safe_messages, _ = self._prepare_and_authorize_cloud_egress(
+                    cloud_prov,
+                    messages,
+                    allow_cloud_vision=allow_cloud_vision,
+                    allow_cloud_vault=allow_cloud_vault,
+                    strict_block=False,
+                    raise_on_block=True,
+                )
+                assert safe_messages is not None
                 c_pid = str(getattr(cloud_prov, "provider_id", None) or "openrouter")
                 c_model = str(getattr(cloud_prov, "model", None) or "")
                 last_usage = None
@@ -423,7 +529,12 @@ class ModelGateway(ModelProvider):
                         yield chunk
                     self._record_call_log(c_pid, c_model, status=200)
                 except Exception as exc:
-                    self._record_call_log(c_pid, c_model, status=getattr(exc, "status_code", "error"), error=str(exc))
+                    safe_err = _sanitize_error_text(exc)
+                    self._record_call_log(c_pid, c_model, status=getattr(exc, "status_code", "error"), error=safe_err)
+                    logger.warning("Cloud stream error (%s/%s): %s", c_pid, c_model, safe_err)
+                    cleaned_exc = _sanitize_exception_for_propagation(exc)
+                    if cleaned_exc is not exc:
+                        raise cleaned_exc from None
                     raise
                 if last_usage:
                     self._record_usage(c_pid, c_model, last_usage)
@@ -470,24 +581,28 @@ class ModelGateway(ModelProvider):
 
             # AUTO_FALLBACK mode: if task_tier == "cloud" and cloud is configured & DLP-safe, prefer cloud; else local-first
             if effective_policy == RoutingPolicy.AUTO_FALLBACK and task_tier == "cloud":
-                requires_key = bool(getattr(cloud_prov, "requires_api_key", True))
-                has_cloud_key = bool(str(getattr(cloud_prov, "api_key", "") or "").strip()) or (not requires_key)
-                if _messages_have_private_egress(messages):
-                    self.last_cloud_fallback_reason = "Private egress content detected; stayed on local model."
-                    logger.info("Privacy-aware routing kept turn local: %s", self.last_cloud_fallback_reason)
-                elif _is_untrusted_cloud_provider(cloud_prov) and _messages_contain_user_data(messages):
-                    self.last_cloud_fallback_reason = "Untrusted cloud provider blocked for turn with user data/tool results; stayed on local model."
-                    logger.info("Privacy-aware routing kept turn local: %s", self.last_cloud_fallback_reason)
-                elif not has_cloud_key:
-                    self.last_cloud_fallback_reason = "No cloud provider configured; ran on local model."
-                    logger.info("Task-tiered cloud route fell back to local: %s", self.last_cloud_fallback_reason)
-                elif has_images and not allow_cloud_vision:
-                    self.last_cloud_fallback_reason = "Cloud vision consent not granted; ran on local model."
-                    logger.info("Task-tiered cloud route fell back to local: %s", self.last_cloud_fallback_reason)
+                safe_messages, block_reason = self._prepare_and_authorize_cloud_egress(
+                    cloud_prov,
+                    messages,
+                    allow_cloud_vision=allow_cloud_vision,
+                    allow_cloud_vault=allow_cloud_vault,
+                    strict_block=True,
+                    require_api_key=True,
+                    raise_on_block=False,
+                )
+                if safe_messages is None:
+                    self.last_cloud_fallback_reason = block_reason
+                    if block_reason and (
+                        "Private egress" in block_reason
+                        or "Untrusted cloud provider" in block_reason
+                        or "Cloud egress blocked" in block_reason
+                    ):
+                        logger.info("Privacy-aware routing kept turn local: %s", block_reason)
+                    else:
+                        logger.info("Task-tiered cloud route fell back to local: %s", block_reason)
                 else:
                     cloud_yielded = False
                     try:
-                        safe_messages = self._apply_cloud_dlp(messages, allow_cloud_vault=allow_cloud_vault, strict_block=True)
                         c_pid = str(getattr(cloud_prov, "provider_id", None) or "openrouter")
                         c_model = str(getattr(cloud_prov, "model", None) or "")
                         last_usage = None
@@ -506,7 +621,7 @@ class ModelGateway(ModelProvider):
                                     c_pid,
                                     c_model,
                                     status=getattr(retry_exc, "status_code", getattr(retry_exc, "error_kind", "error")),
-                                    error=str(retry_exc),
+                                    error=_sanitize_error_text(retry_exc),
                                 )
                                 if cloud_attempt == 0 and not cloud_yielded:
                                     backoff_s = float(getattr(self, "cloud_retry_backoff_sec", 0.25))
@@ -519,7 +634,7 @@ class ModelGateway(ModelProvider):
                                     c_pid,
                                     c_model,
                                     status=getattr(cloud_inner_exc, "status_code", getattr(cloud_inner_exc, "error_kind", "error")),
-                                    error=str(cloud_inner_exc),
+                                    error=_sanitize_error_text(cloud_inner_exc),
                                 )
                                 raise
                         if last_usage:
@@ -528,8 +643,9 @@ class ModelGateway(ModelProvider):
                         return
                     except Exception as cloud_exc:
                         err_kind = getattr(cloud_exc, "error_kind", type(cloud_exc).__name__)
+                        safe_cloud_exc = _sanitize_error_text(cloud_exc)
                         self.last_cloud_fallback_reason = f"cloud model unavailable, used the local model; fell back to local ({err_kind})"
-                        logger.warning("Task-tiered cloud route fell back to local (fail-closed): %s", cloud_exc)
+                        logger.warning("Task-tiered cloud route fell back to local (fail-closed): %s", safe_cloud_exc)
                         if callable(self.emit_notice):
                             try:
                                 self.emit_notice("cloud model unavailable, used the local model")
@@ -537,7 +653,7 @@ class ModelGateway(ModelProvider):
                                 pass
                         elif self.on_fallback:
                             try:
-                                self.on_fallback("Cloud model unavailable; falling back to local model.", cloud_exc)
+                                self.on_fallback("Cloud model unavailable; falling back to local model.", _sanitize_exception_for_propagation(cloud_exc))
                             except Exception:
                                 pass
                         if cloud_yielded:
@@ -558,16 +674,25 @@ class ModelGateway(ModelProvider):
                 if last_usage:
                     self._record_usage("ollama", l_model, last_usage)
             except (ProviderUnavailableError, ContextWindowExceededError, CaelusError, Exception) as exc:
-                self._record_call_log("ollama", l_model, status=getattr(exc, "status_code", "error"), error=str(exc))
-                if has_images and not allow_cloud_vision:
-                    if isinstance(exc, ContextWindowExceededError):
-                        raise
-                    raise CaelusError(
-                        f"Local vision inference failed ({exc}) and cloud vision fallback is blocked without explicit allow_cloud_vision consent."
-                    ) from exc
+                safe_local_exc_text = _sanitize_error_text(exc)
+                self._record_call_log("ollama", l_model, status=getattr(exc, "status_code", "error"), error=safe_local_exc_text)
+                if has_images and not allow_cloud_vision and isinstance(exc, ContextWindowExceededError):
+                    raise
+                safe_messages, _ = self._prepare_and_authorize_cloud_egress(
+                    cloud_prov,
+                    messages,
+                    allow_cloud_vision=allow_cloud_vision,
+                    allow_cloud_vault=allow_cloud_vault,
+                    strict_block=False,
+                    raise_on_block=True,
+                )
+                assert safe_messages is not None
 
                 if self.on_fallback:
-                    self.on_fallback("Local Ollama failed; failing over to cloud provider.", exc)
+                    self.on_fallback(
+                        "Local Ollama failed; failing over to cloud provider.",
+                        _sanitize_exception_for_propagation(exc),
+                    )
 
                 if yielded_any and self.ui_bridge:
                     if hasattr(self.ui_bridge, "turn_reset"):
@@ -578,7 +703,7 @@ class ModelGateway(ModelProvider):
                         self.ui_bridge.status_updated.emit("Failing over to cloud...")
 
                 notice_text = (
-                    f"\n[Notice: Local model unavailable ({exc}). Failing over to cloud provider...]\n\n"
+                    f"\n[Notice: Local model unavailable ({safe_local_exc_text}). Failing over to cloud provider...]\n\n"
                     if self.emit_notice
                     else ""
                 )
@@ -591,13 +716,27 @@ class ModelGateway(ModelProvider):
                     text_delta=notice_text,
                 )
 
-                safe_messages = self._apply_cloud_dlp(messages, allow_cloud_vault=allow_cloud_vault)
                 c_model = str(getattr(cloud_prov, "model", None) or "")
                 last_cloud_usage = None
-                async for chunk in cloud_prov.stream_chat(safe_messages, tools, temperature, max_tokens):
-                    if chunk.usage:
-                        last_cloud_usage = chunk.usage
-                    yield chunk
+                try:
+                    async for chunk in cloud_prov.stream_chat(safe_messages, tools, temperature, max_tokens):
+                        if chunk.usage:
+                            last_cloud_usage = chunk.usage
+                        yield chunk
+                    self._record_call_log(cloud_provider_id, c_model, status=200)
+                except Exception as cloud_exc:
+                    safe_cloud_err = _sanitize_error_text(cloud_exc)
+                    self._record_call_log(
+                        cloud_provider_id,
+                        c_model,
+                        status=getattr(cloud_exc, "status_code", "error"),
+                        error=safe_cloud_err,
+                    )
+                    logger.warning("Cloud failover stream error (%s/%s): %s", cloud_provider_id, c_model, safe_cloud_err)
+                    cleaned_exc = _sanitize_exception_for_propagation(cloud_exc)
+                    if cleaned_exc is not cloud_exc:
+                        raise cleaned_exc from None
+                    raise
                 if last_cloud_usage:
                     self._record_usage(cloud_provider_id, c_model, last_cloud_usage)
         finally:
@@ -632,52 +771,107 @@ class ModelGateway(ModelProvider):
         max_tokens: Optional[int] = None,
         allow_cloud_vision: bool = False,
         allow_cloud_vault: bool = False,
+        fallback_model_override: Optional[str] = None,
+        cloud_provider_override: Optional[str] = None,
     ) -> ChatResponse:
         effective_policy = policy_override or self.policy
         has_images = _messages_contain_image(messages)
-        if effective_policy == RoutingPolicy.CLOUD_ONLY:
-            if has_images and not allow_cloud_vision:
-                raise CaelusError(
-                    "Cloud vision upload blocked: explicit allow_cloud_vision consent is required."
-                )
-            safe_messages = self._apply_cloud_dlp(messages, allow_cloud_vault=allow_cloud_vault)
-            resp = await self.openrouter.complete_chat(safe_messages, tools, temperature, max_tokens)
-            c_pid = str(getattr(self.openrouter, "provider_id", None) or "openrouter")
-            c_model = str(getattr(self.openrouter, "model", None) or "")
-            self._record_usage(c_pid, c_model, getattr(resp, "usage", None))
-            return resp
-        local_kwargs = await self._resolve_local_vision_kwargs(has_images)
-        await self._prepare_local_governor(local_kwargs)
-        if local_kwargs and not isinstance(self.ollama, type):
-            import inspect
-            try:
-                sig_p = inspect.signature(self.ollama.complete_chat).parameters
-                accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_p.values())
-                if not accepts_varkw:
-                    local_kwargs = {k: v for k, v in local_kwargs.items() if k in sig_p}
-            except Exception:
-                pass
-        if effective_policy == RoutingPolicy.LOCAL_ONLY:
-            resp = await self.ollama.complete_chat(messages, tools, temperature, max_tokens, **local_kwargs)
-            self._record_usage("ollama", str(local_kwargs.get("model_override") or getattr(self.ollama, "model", "")), getattr(resp, "usage", None))
-            return resp
+        cloud_prov = self.openrouter
+        temp_cloud_prov: Optional[Any] = None
+        if effective_policy != RoutingPolicy.LOCAL_ONLY and (cloud_provider_override or fallback_model_override):
+            active_cfg = self._resolve_cfg()
+            base_id = (
+                cloud_provider_override
+                or getattr(self.openrouter, "provider_id", None)
+                or getattr(active_cfg, "cloud_provider", "openrouter")
+            )
+            temp_cloud_prov = build_cloud_provider_from_config(
+                active_cfg,
+                provider_id=base_id,
+                model_override=fallback_model_override or getattr(self.openrouter, "model", None),
+            )
+            cloud_prov = temp_cloud_prov
         try:
-            resp = await self.ollama.complete_chat(messages, tools, temperature, max_tokens, **local_kwargs)
-            self._record_usage("ollama", str(local_kwargs.get("model_override") or getattr(self.ollama, "model", "")), getattr(resp, "usage", None))
-            return resp
-        except (ProviderUnavailableError, ContextWindowExceededError, CaelusError, Exception) as exc:
-            if has_images and not allow_cloud_vision:
-                if isinstance(exc, ContextWindowExceededError):
+            if effective_policy == RoutingPolicy.CLOUD_ONLY:
+                safe_messages, _ = self._prepare_and_authorize_cloud_egress(
+                    cloud_prov,
+                    messages,
+                    allow_cloud_vision=allow_cloud_vision,
+                    allow_cloud_vault=allow_cloud_vault,
+                    strict_block=False,
+                    raise_on_block=True,
+                )
+                assert safe_messages is not None
+                c_pid = str(getattr(cloud_prov, "provider_id", None) or "openrouter")
+                c_model = str(getattr(cloud_prov, "model", None) or "")
+                try:
+                    resp = await cloud_prov.complete_chat(safe_messages, tools, temperature, max_tokens)
+                    self._record_call_log(c_pid, c_model, status=200)
+                except Exception as exc:
+                    safe_err = _sanitize_error_text(exc)
+                    self._record_call_log(c_pid, c_model, status=getattr(exc, "status_code", "error"), error=safe_err)
+                    logger.warning("Cloud complete error (%s/%s): %s", c_pid, c_model, safe_err)
+                    cleaned_exc = _sanitize_exception_for_propagation(exc)
+                    if cleaned_exc is not exc:
+                        raise cleaned_exc from None
                     raise
-                raise CaelusError(
-                    f"Local vision inference failed ({exc}) and cloud vision fallback is blocked."
-                ) from exc
-            safe_messages = self._apply_cloud_dlp(messages, allow_cloud_vault=allow_cloud_vault)
-            resp = await self.openrouter.complete_chat(safe_messages, tools, temperature, max_tokens)
-            c_pid = str(getattr(self.openrouter, "provider_id", None) or "openrouter")
-            c_model = str(getattr(self.openrouter, "model", None) or "")
-            self._record_usage(c_pid, c_model, getattr(resp, "usage", None))
-            return resp
+                self._record_usage(c_pid, c_model, getattr(resp, "usage", None))
+                return resp
+            local_kwargs = await self._resolve_local_vision_kwargs(has_images)
+            await self._prepare_local_governor(local_kwargs)
+            if local_kwargs and not isinstance(self.ollama, type):
+                import inspect
+                try:
+                    sig_p = inspect.signature(self.ollama.complete_chat).parameters
+                    accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_p.values())
+                    if not accepts_varkw:
+                        local_kwargs = {k: v for k, v in local_kwargs.items() if k in sig_p}
+                except Exception:
+                    pass
+            if effective_policy == RoutingPolicy.LOCAL_ONLY:
+                resp = await self.ollama.complete_chat(messages, tools, temperature, max_tokens, **local_kwargs)
+                self._record_usage("ollama", str(local_kwargs.get("model_override") or getattr(self.ollama, "model", "")), getattr(resp, "usage", None))
+                return resp
+            try:
+                resp = await self.ollama.complete_chat(messages, tools, temperature, max_tokens, **local_kwargs)
+                self._record_usage("ollama", str(local_kwargs.get("model_override") or getattr(self.ollama, "model", "")), getattr(resp, "usage", None))
+                return resp
+            except (ProviderUnavailableError, ContextWindowExceededError, CaelusError, Exception) as exc:
+                self._record_call_log(
+                    "ollama",
+                    str(local_kwargs.get("model_override") or getattr(self.ollama, "model", "")),
+                    status=getattr(exc, "status_code", "error"),
+                    error=_sanitize_error_text(exc),
+                )
+                if has_images and not allow_cloud_vision and isinstance(exc, ContextWindowExceededError):
+                    raise
+                safe_messages, _ = self._prepare_and_authorize_cloud_egress(
+                    cloud_prov,
+                    messages,
+                    allow_cloud_vision=allow_cloud_vision,
+                    allow_cloud_vault=allow_cloud_vault,
+                    strict_block=False,
+                    raise_on_block=True,
+                )
+                assert safe_messages is not None
+                c_pid = str(getattr(cloud_prov, "provider_id", None) or "openrouter")
+                c_model = str(getattr(cloud_prov, "model", None) or "")
+                try:
+                    resp = await cloud_prov.complete_chat(safe_messages, tools, temperature, max_tokens)
+                    self._record_call_log(c_pid, c_model, status=200)
+                except Exception as cloud_exc:
+                    safe_cloud_err = _sanitize_error_text(cloud_exc)
+                    self._record_call_log(c_pid, c_model, status=getattr(cloud_exc, "status_code", "error"), error=safe_cloud_err)
+                    logger.warning("Cloud failover complete error (%s/%s): %s", c_pid, c_model, safe_cloud_err)
+                    cleaned_exc = _sanitize_exception_for_propagation(cloud_exc)
+                    if cleaned_exc is not cloud_exc:
+                        raise cleaned_exc from None
+                    raise
+                self._record_usage(c_pid, c_model, getattr(resp, "usage", None))
+                return resp
+        finally:
+            if temp_cloud_prov is not None and hasattr(temp_cloud_prov, "aclose"):
+                await temp_cloud_prov.aclose()
 
     async def aclose(self) -> None:
         """Closes both primary and fallback provider connection pools."""

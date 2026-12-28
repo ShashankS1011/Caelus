@@ -220,17 +220,17 @@ class HandleFirstCodingTools:
         target = Path(path)
         if "\x00" in content:
             raise BinaryFileError("Cannot write NUL bytes into a text file.")
+        resolved = self._resolve_target(target, "write")
+        normalized = _normalize_newlines(content, newline)
+        raw_out = _encode_text(normalized, encoding)
         try:
-            prev_raw, _ = self._read_raw_handle(target)
-            self._push_undo(target, prev_raw)
+            prev_raw, _ = self._read_raw_handle(resolved)
+            self._push_undo(resolved, prev_raw)
         except FileNotFoundError:
             pass
         except OSError:
             pass
 
-        normalized = _normalize_newlines(content, newline)
-        raw_out = _encode_text(normalized, encoding)
-        resolved = self._resolve_target(target, "write")
         mtime = self._write_raw_handle(resolved, raw_out)
         return EditResult(
             path=str(resolved),

@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import threading
-from typing import AsyncIterator, Awaitable, Callable, Dict, List, Optional, Union, Any
+from typing import AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple, Union, Any
 from caelus.types import ChatMessage, Role
 from caelus.protocols import (
     SpeechToTextEngine,
@@ -152,30 +152,30 @@ class VoicePipeline:
         try:
             while True:
                 chunk = await self._audio_queue.get()
-                if chunk is None:
-                    self._audio_queue.task_done()
-                    break
-                self._is_playing_audio = True
-                if self.on_playback_start:
-                    try:
-                        if asyncio.iscoroutinefunction(self.on_playback_start):
-                            await self.on_playback_start()
-                        else:
-                            self.on_playback_start()
-                    except Exception:
-                        pass
-                if self.bridge and hasattr(self.bridge, "companion_state_changed"):
-                    try:
-                        self.bridge.companion_state_changed.emit("speaking")
-                    except Exception:
-                        pass
                 try:
-                    await self._play_audio_chunk(chunk)
-                except Exception:
-                    pass
+                    if chunk is None:
+                        break
+                    self._is_playing_audio = True
+                    if self.on_playback_start:
+                        try:
+                            if asyncio.iscoroutinefunction(self.on_playback_start):
+                                await self.on_playback_start()
+                            else:
+                                self.on_playback_start()
+                        except Exception as exc:
+                            logger.warning("on_playback_start callback failed: %s", exc)
+                    if self.bridge and hasattr(self.bridge, "companion_state_changed"):
+                        try:
+                            self.bridge.companion_state_changed.emit("speaking")
+                        except Exception as exc:
+                            logger.warning("companion_state_changed('speaking') emit failed: %s", exc)
+                    try:
+                        await self._play_audio_chunk(chunk)
+                    except Exception as exc:
+                        logger.warning("Audio chunk playback failed: %s", exc)
                 finally:
                     self._audio_queue.task_done()
-                    if self._audio_queue.empty():
+                    if chunk is not None and self._audio_queue.empty():
                         self._is_playing_audio = False
                         loop = asyncio.get_running_loop()
                         await loop.run_in_executor(None, self._close_output_stream_locked)
@@ -185,22 +185,25 @@ class VoicePipeline:
                                     await self.on_playback_end()
                                 else:
                                     self.on_playback_end()
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.warning("on_playback_end callback failed: %s", exc)
         except asyncio.CancelledError:
             self._is_playing_audio = False
 
-    async def enqueue_audio(self, audio_data: bytes) -> None:
-        """Enqueues audio data into the background playback queue."""
-        if not audio_data:
+    async def enqueue_audio(self, audio_bytes: bytes, sample_rate: Optional[int] = None) -> None:
+        """Enqueues audio data (with optional native sample rate) into the background playback queue."""
+        if not audio_bytes:
             return
         self._playback_aborted = False
         self._ensure_playback_worker()
-        await self._audio_queue.put(audio_data)
+        item: Union[bytes, Tuple[bytes, int]] = (
+            (audio_bytes, int(sample_rate)) if sample_rate is not None else audio_bytes
+        )
+        await self._audio_queue.put(item)
 
-    async def enqueue_audio_chunk(self, audio_data: bytes) -> None:
+    async def enqueue_audio_chunk(self, audio_data: bytes, sample_rate: Optional[int] = None) -> None:
         """Alias for enqueue_audio."""
-        await self.enqueue_audio(audio_data)
+        await self.enqueue_audio(audio_data, sample_rate=sample_rate)
 
     async def wait_for_playback(self) -> None:
         """Awaits completion of all currently enqueued playback items."""
@@ -268,15 +271,20 @@ class VoicePipeline:
             except Exception:
                 pass
 
-    async def _play_audio_chunk(self, audio_data: bytes) -> None:
+    async def _play_audio_chunk(self, audio_data: Union[bytes, Tuple[bytes, int]]) -> None:
         """Dispatches audio bytes to the configured playback handler or audio device."""
-        if not audio_data:
+        chunk_sr: Optional[int] = None
+        if isinstance(audio_data, tuple):
+            audio_bytes, chunk_sr = audio_data
+        else:
+            audio_bytes = audio_data
+        if not audio_bytes:
             return
         if self.on_audio_chunk:
             if asyncio.iscoroutinefunction(self.on_audio_chunk):
-                await self.on_audio_chunk(audio_data)
+                await self.on_audio_chunk(audio_bytes)
             else:
-                self.on_audio_chunk(audio_data)
+                self.on_audio_chunk(audio_bytes)
             return
 
         try:
@@ -286,7 +294,7 @@ class VoicePipeline:
             loop = asyncio.get_running_loop()
 
             def _play():
-                data = audio_data
+                data = audio_bytes
                 if not data:
                     return
                 out_dev = getattr(self, "output_device", None)
@@ -312,7 +320,11 @@ class VoicePipeline:
                 if not data:
                     return
                 arr = np.frombuffer(data, dtype=np.int16)
-                sr = int(getattr(self.tts, "sample_rate", 24000))
+                sr = (
+                    int(chunk_sr)
+                    if (chunk_sr is not None and int(chunk_sr) > 0)
+                    else int(getattr(self.tts, "sample_rate", 24000))
+                )
                 stream_lock = getattr(self, "_stream_lock", None)
                 if not hasattr(sd, "OutputStream") or stream_lock is None:
                     with _AUDIO_IO_LOCK:

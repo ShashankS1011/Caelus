@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -16,8 +17,11 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import uuid
 import zipfile
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 BACKUP_MAGIC = b"CAELUSB1"
 SCRYPT_N = 1 << 15
@@ -327,6 +331,57 @@ def verify_backup(backup_path: Path, passphrase: str) -> Dict[str, Any]:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _write_sibling_temp(src: Path, dest: Path, prefix: str) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=prefix, suffix=".tmp", delete=False) as tf:
+        tmp_path = Path(tf.name)
+        with open(src, "rb") as rf:
+            shutil.copyfileobj(rf, tf, length=1024 * 1024)
+        tf.flush()
+        os.fsync(tf.fileno())
+    return tmp_path
+
+
+def _atomic_swap_with_sidecars(temp_pairs: List[Tuple[Path, Path]]) -> None:
+    """Moves all live DBs and -wal/-shm sidecars aside before swapping staged DBs in, rolling back fully on error."""
+    token = uuid.uuid4().hex
+    moved_aside: List[Tuple[Path, Path]] = []
+    swapped_in: List[Path] = []
+    try:
+        for _, live_path in temp_pairs:
+            for orig in (live_path, Path(f"{live_path}-wal"), Path(f"{live_path}-shm")):
+                if orig.exists():
+                    bak = orig.with_name(f"{orig.name}.bak.{token}")
+                    os.replace(orig, bak)
+                    moved_aside.append((bak, orig))
+        for tmp_path, live_path in temp_pairs:
+            os.replace(tmp_path, live_path)
+            swapped_in.append(live_path)
+    except Exception:
+        for live_path in reversed(swapped_in):
+            _unlink_quietly(live_path)
+        for bak, orig in reversed(moved_aside):
+            if bak.exists():
+                try:
+                    os.replace(bak, orig)
+                except Exception as rb_exc:
+                    logger.error("Rollback failed restoring %s from %s: %s", orig, bak, rb_exc)
+        raise
+    finally:
+        for tmp_path, _ in temp_pairs:
+            _unlink_quietly(tmp_path)
+
+    for bak, _ in moved_aside:
+        _unlink_quietly(bak)
+
+
 def restore_encrypted_backup(
     backup_path: Path,
     passphrase: str,
@@ -334,13 +389,19 @@ def restore_encrypted_backup(
     tombstone_ledger: Optional[Any] = None,
     tasks_db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Verifies archive in staging, removes stale WAL/SHM, swaps memory.db (+ optional tasks.db) atomically, and reconciles tombstones."""
-    target = Path(target_memory_db).resolve()
+    """Verifies archive and reconciles tombstones in staging, then swaps DBs (+ sidecars) atomically with full rollback."""
+    target = _validate_local_file_path(Path(target_memory_db))
+    t_target: Optional[Path] = None
+    if tasks_db_path is not None:
+        t_target = _validate_local_file_path(Path(tasks_db_path))
+        if t_target == target:
+            raise ValueError("target_memory_db and tasks_db_path must be distinct paths.")
     if tombstone_ledger is not None:
         tombstone_ledger.verify_integrity()
 
     plaintext = _decrypt_and_validate_archive(backup_path, passphrase)
     tmp_dir = Path(tempfile.mkdtemp(prefix="caelus-rst-"))
+    created_temps: List[Path] = []
     tasks_restored = False
     try:
         staged_tasks: Optional[Path] = None
@@ -350,37 +411,9 @@ def restore_encrypted_backup(
                 raise BackupCryptoError("Backup archive missing memory.db")
             staged_db = tmp_dir / "memory.db"
             _extract_and_check_db(zf, "memory.db", staged_db)
-            if tasks_db_path is not None and "tasks.db" in names:
+            if t_target is not None and "tasks.db" in names:
                 staged_tasks = tmp_dir / "tasks.db"
                 _extract_and_check_db(zf, "tasks.db", staged_tasks)
-
-        target.parent.mkdir(parents=True, exist_ok=True)
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(str(target) + suffix)
-            if sidecar.exists():
-                sidecar.unlink()
-
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".restore_", suffix=".tmp", delete=False) as tf:
-            tmp_target = Path(tf.name)
-            tf.write(staged_db.read_bytes())
-            tf.flush()
-            os.fsync(tf.fileno())
-        os.replace(tmp_target, target)
-
-        if staged_tasks is not None and tasks_db_path is not None:
-            t_target = Path(tasks_db_path).resolve()
-            t_target.parent.mkdir(parents=True, exist_ok=True)
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(str(t_target) + suffix)
-                if sidecar.exists():
-                    sidecar.unlink()
-            with tempfile.NamedTemporaryFile(dir=t_target.parent, prefix=".restore_tasks_", suffix=".tmp", delete=False) as tf:
-                tmp_t = Path(tf.name)
-                tf.write(staged_tasks.read_bytes())
-                tf.flush()
-                os.fsync(tf.fileno())
-            os.replace(tmp_t, t_target)
-            tasks_restored = True
 
         purged = 0
         if tombstone_ledger is not None:
@@ -388,13 +421,25 @@ def restore_encrypted_backup(
             from caelus.memory.sqlite_store import SQLiteMemoryStore
 
             tmp_store = SQLiteMemoryStore(
-                MemoryConfig(db_path=str(target)),
+                MemoryConfig(db_path=str(staged_db)),
                 tombstone_ledger=tombstone_ledger,
             )
             try:
                 purged = tmp_store._sync_reconcile_tombstones()
+                tmp_store._sync_checkpoint(mode="TRUNCATE", raise_on_error=True)
             finally:
                 tmp_store.close()
+
+        tmp_mem = _write_sibling_temp(staged_db, target, ".restore_")
+        created_temps.append(tmp_mem)
+        temp_pairs: List[Tuple[Path, Path]] = [(tmp_mem, target)]
+        if staged_tasks is not None and t_target is not None:
+            tmp_t = _write_sibling_temp(staged_tasks, t_target, ".restore_tasks_")
+            created_temps.append(tmp_t)
+            temp_pairs.append((tmp_t, t_target))
+
+        _atomic_swap_with_sidecars(temp_pairs)
+        tasks_restored = staged_tasks is not None and t_target is not None
 
         return {
             "restored": True,
@@ -403,4 +448,6 @@ def restore_encrypted_backup(
             "tasks_restored": tasks_restored,
         }
     finally:
+        for tmp_path in created_temps:
+            _unlink_quietly(tmp_path)
         shutil.rmtree(tmp_dir, ignore_errors=True)

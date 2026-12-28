@@ -381,10 +381,12 @@ class NamedPipeClient:
         cloud_provider: Optional[str] = None,
         role_id: Optional[str] = None,
         companion_id: Optional[str] = None,
+        timeout: float = 120.0,
     ) -> Iterator[str]:
         """Dispatches a a turn to the daemon and yields text token deltas, handling duplex approvals."""
         self.connect()
         req_id = self._next_req_id()
+        stream_deadline = (time.perf_counter() + float(timeout)) if timeout is not None else None
 
         params: Dict[str, Any] = {
             "prompt": prompt,
@@ -416,7 +418,11 @@ class NamedPipeClient:
         self._write_all(req_frame.serialize())
 
         while True:
-            frame = Frame.read_from_stream(self._stream)
+            try:
+                frame = self._read_frame_deadline(stream_deadline)
+            except TimeoutError as exc:
+                self.close()
+                raise PipeConnectionError(f"Streaming turn timed out after {float(timeout):.1f}s") from exc
             if frame is None:
                 raise PipeConnectionError("Pipe connection closed prematurely during streaming")
 
@@ -503,6 +509,11 @@ class NamedPipeClient:
                     yield data
 
             elif frame.frame_type == FrameType.STREAM_END:
+                end_data = frame.payload_json() or {}
+                if isinstance(end_data, dict):
+                    for notice in end_data.get("notices") or []:
+                        if notice:
+                            yield f"\n[Notice: {notice}]\n"
                 break
 
             elif frame.frame_type == FrameType.ERROR:
@@ -578,3 +589,48 @@ class NamedPipeClient:
 
     def replay_procedural_skill(self, skill_id: str, session_id: str = "procedural-ui") -> Dict[str, Any]:
         return self.call("caelus.replay_procedural_skill", {"skill_id": skill_id, "session_id": session_id})
+
+    def query_ambient(
+        self,
+        query: str = "",
+        limit: int = 10,
+        app_filter: Optional[str] = None,
+        since_hours: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"query": query, "limit": int(limit)}
+        if app_filter is not None:
+            params["app_filter"] = app_filter
+        if since_hours is not None:
+            params["since_hours"] = float(since_hours)
+        return self.call("caelus.query_ambient", params)
+
+    def discover_workflows(
+        self,
+        min_occurrences: int = 3,
+        since_hours: float = 168.0,
+    ) -> Dict[str, Any]:
+        return self.call(
+            "caelus.discover_workflows",
+            {"min_occurrences": int(min_occurrences), "since_hours": float(since_hours)},
+        )
+
+    def list_tts_providers(self) -> Dict[str, Any]:
+        return self.call("caelus.list_tts_providers")
+
+    def evaluate_os_event(
+        self,
+        kind: str,
+        source_app: str,
+        window_title: str = "",
+        summary: str = "",
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "kind": kind,
+            "source_app": source_app,
+            "window_title": window_title,
+            "summary": summary,
+        }
+        if payload is not None:
+            params["payload"] = payload
+        return self.call("caelus.evaluate_os_event", params)

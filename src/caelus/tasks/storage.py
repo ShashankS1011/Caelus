@@ -65,6 +65,88 @@ class TaskStorage:
             cur.close()
         return conn
 
+    _TASK_STEPS_COLUMNS = (
+        "id",
+        "plan_id",
+        "step_index",
+        "title",
+        "description",
+        "tool_name",
+        "arguments_json",
+        "dependencies_json",
+        "status",
+        "result",
+        "error",
+        "verification_json",
+        "idempotency_key",
+        "retry_count",
+        "max_retries",
+        "dead_letter_reason",
+        "started_at",
+        "completed_at",
+    )
+
+    _TASK_STEPS_SCHEMA_SQL = """
+                        id TEXT NOT NULL,
+                        plan_id TEXT NOT NULL,
+                        step_index INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        description TEXT DEFAULT '',
+                        tool_name TEXT,
+                        arguments_json TEXT DEFAULT '{}',
+                        dependencies_json TEXT DEFAULT '[]',
+                        status TEXT NOT NULL,
+                        result TEXT DEFAULT '',
+                        error TEXT DEFAULT '',
+                        verification_json TEXT,
+                        idempotency_key TEXT,
+                        retry_count INTEGER DEFAULT 0,
+                        max_retries INTEGER DEFAULT 0,
+                        dead_letter_reason TEXT,
+                        started_at REAL,
+                        completed_at REAL,
+                        PRIMARY KEY (plan_id, id),
+                        FOREIGN KEY (plan_id) REFERENCES tasks (id) ON DELETE CASCADE
+    """
+
+    def _migrate_task_steps_composite_pk(self, cur: sqlite3.Cursor) -> None:
+        """Atomically migrates legacy single-column task_steps PK (id) to (plan_id, id)."""
+        cur.execute("PRAGMA table_info(task_steps);")
+        pk_cols = sorted(
+            (int(row["pk"]), row["name"])
+            for row in cur.fetchall()
+            if int(row["pk"]) > 0
+        )
+        if pk_cols == [(1, "plan_id"), (2, "id")]:
+            return
+
+        cur.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'index' AND tbl_name = 'task_steps' AND sql IS NOT NULL;"
+        )
+        index_sqls = [row["sql"] for row in cur.fetchall()]
+
+        cur.execute("SELECT COUNT(*) FROM task_steps;")
+        old_count = int(cur.fetchone()[0])
+
+        cols_csv = ", ".join(self._TASK_STEPS_COLUMNS)
+        cur.execute("DROP TABLE IF EXISTS task_steps_new;")
+        cur.execute(f"CREATE TABLE task_steps_new ({self._TASK_STEPS_SCHEMA_SQL});")
+        cur.execute(
+            f"INSERT INTO task_steps_new ({cols_csv}) SELECT {cols_csv} FROM task_steps;"
+        )
+        cur.execute("SELECT COUNT(*) FROM task_steps_new;")
+        new_count = int(cur.fetchone()[0])
+        if new_count != old_count:
+            raise RuntimeError(
+                f"task_steps migration row count mismatch: expected {old_count}, got {new_count}"
+            )
+
+        cur.execute("DROP TABLE task_steps;")
+        cur.execute("ALTER TABLE task_steps_new RENAME TO task_steps;")
+        for idx_sql in index_sqls:
+            cur.execute(idx_sql)
+
     def _init_db(self) -> None:
         """Initializes database schema and indices if not present."""
         with self._lock:
@@ -115,28 +197,8 @@ class TaskStorage:
                         pass
 
                 cur.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS task_steps (
-                        id TEXT PRIMARY KEY,
-                        plan_id TEXT NOT NULL,
-                        step_index INTEGER NOT NULL,
-                        title TEXT NOT NULL,
-                        description TEXT DEFAULT '',
-                        tool_name TEXT,
-                        arguments_json TEXT DEFAULT '{}',
-                        dependencies_json TEXT DEFAULT '[]',
-                        status TEXT NOT NULL,
-                        result TEXT DEFAULT '',
-                        error TEXT DEFAULT '',
-                        verification_json TEXT,
-                        idempotency_key TEXT,
-                        retry_count INTEGER DEFAULT 0,
-                        max_retries INTEGER DEFAULT 0,
-                        dead_letter_reason TEXT,
-                        started_at REAL,
-                        completed_at REAL,
-                        FOREIGN KEY (plan_id) REFERENCES tasks (id) ON DELETE CASCADE
-                    );
+                    f"""
+                    CREATE TABLE IF NOT EXISTS task_steps ({self._TASK_STEPS_SCHEMA_SQL});
                     """
                 )
                 cur.execute("PRAGMA table_info(task_steps);")
@@ -152,6 +214,7 @@ class TaskStorage:
                             cur.execute(f"ALTER TABLE task_steps ADD COLUMN {col_name} {col_def};")
                         except Exception:
                             pass
+                self._migrate_task_steps_composite_pk(cur)
 
                 cur.execute(
                     """
@@ -437,8 +500,7 @@ class TaskStorage:
                             verification_json, idempotency_key, retry_count, max_retries,
                             dead_letter_reason, started_at, completed_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET
-                            plan_id = excluded.plan_id,
+                        ON CONFLICT(plan_id, id) DO UPDATE SET
                             step_index = excluded.step_index,
                             title = excluded.title,
                             description = excluded.description,
@@ -581,6 +643,19 @@ class TaskStorage:
                     except ValueError:
                         step_status_str = str(step.status).lower()
 
+                target_plan_id = plan_id
+                if target_plan_id is None:
+                    cur.execute("SELECT plan_id FROM task_steps WHERE id = ?;", (step.id,))
+                    matches = [row["plan_id"] for row in cur.fetchall()]
+                    if not matches:
+                        cur.execute("COMMIT;")
+                        return False
+                    if len(matches) > 1:
+                        raise ValueError(
+                            f"Ambiguous step_id '{step.id}' exists in multiple plans ({matches}); pass plan_id."
+                        )
+                    target_plan_id = matches[0]
+
                 cur.execute(
                     """
                     UPDATE task_steps SET
@@ -594,7 +669,7 @@ class TaskStorage:
                         dead_letter_reason = ?,
                         started_at = ?,
                         completed_at = ?
-                    WHERE id = ?;
+                    WHERE plan_id = ? AND id = ?;
                     """,
                     (
                         step_status_str,
@@ -607,23 +682,14 @@ class TaskStorage:
                         step.dead_letter_reason,
                         step.started_at,
                         step.completed_at,
+                        target_plan_id,
                         step.id,
                     ),
                 )
                 updated = cur.rowcount > 0
 
-                # Update updated_at on the parent task
-                now = time.time()
-                if plan_id:
-                    cur.execute("UPDATE tasks SET updated_at = ? WHERE id = ?;", (now, plan_id))
-                else:
-                    cur.execute(
-                        """
-                        UPDATE tasks SET updated_at = ?
-                        WHERE id = (SELECT plan_id FROM task_steps WHERE id = ?);
-                        """,
-                        (now, step.id),
-                    )
+                if updated:
+                    cur.execute("UPDATE tasks SET updated_at = ? WHERE id = ?;", (time.time(), target_plan_id))
 
                 cur.execute("COMMIT;")
                 return updated
@@ -683,18 +749,31 @@ class TaskStorage:
             finally:
                 cur.close()
 
-    def get_step(self, step_id: str) -> Optional[TaskStep]:
-        """Retrieves a single step by ID."""
+    def get_step(self, step_id: str, plan_id: Optional[str] = None) -> Optional[TaskStep]:
+        """Retrieves a single step by ID, scoped to plan_id when provided."""
         with self._lock:
             if self._conn is None:
                 raise RuntimeError("Database connection is closed.")
             cur = self._conn.cursor()
             try:
+                if plan_id is not None:
+                    cur.execute(
+                        "SELECT * FROM task_steps WHERE plan_id = ? AND id = ?;",
+                        (plan_id, step_id),
+                    )
+                    row = cur.fetchone()
+                    return self._row_to_step(row) if row is not None else None
+
                 cur.execute("SELECT * FROM task_steps WHERE id = ?;", (step_id,))
-                row = cur.fetchone()
-                if row is None:
+                rows = cur.fetchall()
+                if not rows:
                     return None
-                return self._row_to_step(row)
+                if len(rows) > 1:
+                    plan_ids = [row["plan_id"] for row in rows]
+                    raise ValueError(
+                        f"Ambiguous step_id '{step_id}' exists in multiple plans ({plan_ids}); pass plan_id."
+                    )
+                return self._row_to_step(rows[0])
             finally:
                 cur.close()
 

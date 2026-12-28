@@ -6,6 +6,18 @@ import {
   SaturaCharacter,
   ThenaCharacter,
 } from "../characters/CelestialCharacters";
+import {
+  FALLBACK_VOICE_PACKS,
+  VoicePackInfo,
+  VoicePackProgressPayload,
+  formatVoicePackProgress,
+  summarizeSelectedVoice,
+} from "../../utils/ttsProviderUi";
+import {
+  classifyCloudTestResult,
+  formatProviderTabBadge,
+  type CloudTestUiState,
+} from "../../utils/cloudProviderUi";
 
 export type CloudProviderId = "openrouter" | "gemini" | "nvidia" | "freellmapi";
 
@@ -176,7 +188,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     initialState?.freellmapi_base_url || "http://localhost:3001/v1"
   );
   const [allowCloudVision, setAllowCloudVision] = useState(Boolean(initialState?.allow_cloud_vision));
-  const [cloudTestStatus, setCloudTestStatus] = useState<Record<string, { ok?: boolean; msg: string; testing?: boolean }>>({});
+  const [cloudTestStatus, setCloudTestStatus] = useState<Record<string, CloudTestUiState>>({});
 
   // Step 3: Folders, Obsidian, Companion & Voice
   const [workspaceRoot, setWorkspaceRoot] = useState(initialState?.workspace_root || "");
@@ -186,6 +198,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const [companionId, setCompanionId] = useState<CharacterFamily>(
     (initialState?.active_companion as CharacterFamily) || "satura"
   );
+  const [voicePacks, setVoicePacks] = useState<VoicePackInfo[]>(FALLBACK_VOICE_PACKS);
+  const [activeVoiceProvider, setActiveVoiceProvider] = useState<string>("builtin");
+  const [installingPackId, setInstallingPackId] = useState<string | null>(null);
+  const [voicePackProgress, setVoicePackProgress] = useState<VoicePackProgressPayload | null>(null);
+  const [voicePackNotice, setVoicePackNotice] = useState<string>("");
 
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
@@ -256,6 +273,15 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       } catch {
         setOllamaOnline(false);
       }
+      try {
+        const vpRes = await invoke<{ packs?: VoicePackInfo[]; active_provider?: string }>("list_voice_packs");
+        if (Array.isArray(vpRes?.packs) && vpRes.packs.length > 0) {
+          setVoicePacks(vpRes.packs);
+        }
+        if (typeof vpRes?.active_provider === "string" && vpRes.active_provider) {
+          setActiveVoiceProvider(vpRes.active_provider);
+        }
+      } catch {}
     } catch {}
   };
 
@@ -285,6 +311,55 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       if (unlisten) unlisten();
     };
   }, [isTauri]);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    import("@tauri-apps/api/event").then(({ listen }) => {
+      listen<VoicePackProgressPayload>("caelus://voice-pack-progress", (ev) => {
+        if (cancelled || !ev.payload) return;
+        setVoicePackProgress(ev.payload);
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [isTauri]);
+
+  const handleInstallVoicePack = async (packId: string) => {
+    if (installingPackId) return;
+    if (!isTauri) {
+      setVoicePackNotice("Voice pack download is only available in the desktop app.");
+      return;
+    }
+    setInstallingPackId(packId);
+    setVoicePackNotice("");
+    setVoicePackProgress({ pack_id: packId, status: "downloading", percent: 0 });
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const res = await invoke<{ packs?: VoicePackInfo[]; provider?: string }>("install_voice_pack", {
+        packId,
+        activate: true,
+      });
+      if (Array.isArray(res?.packs) && res.packs.length > 0) {
+        setVoicePacks(res.packs);
+      }
+      if (typeof res?.provider === "string" && res.provider) {
+        setActiveVoiceProvider(res.provider);
+      }
+      setVoicePackNotice("Voice pack installed and ready.");
+      setVoicePackProgress(null);
+    } catch (err) {
+      setVoicePackNotice(`Voice pack install failed: ${String(err)}`);
+    } finally {
+      setInstallingPackId(null);
+    }
+  };
 
   const handleStartOllama = async () => {
     setStartingOllama(true);
@@ -348,27 +423,24 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             baseUrl: pid === "freellmapi" ? freeLlmBaseUrl : null,
           }
         );
-        const ok = res.status === "online";
+        const uiState = classifyCloudTestResult(res);
+        if (uiState.ok === true && enteredKey) {
+          setApiKeys((prev) => ({ ...prev, [pid]: "" }));
+        }
         setCloudTestStatus((prev) => ({
           ...prev,
-          [pid]: {
-            testing: false,
-            ok,
-            msg: ok
-              ? `Connected (${res.model_count ?? 1} model(s) visible)`
-              : res.message || "Could not reach provider",
-          },
+          [pid]: uiState,
         }));
       } else {
         setCloudTestStatus((prev) => ({
           ...prev,
-          [pid]: { testing: false, ok: true, msg: "Saved (preview mode)" },
+          [pid]: { testing: false, ok: true, kind: "ok", msg: "Saved (preview mode)" },
         }));
       }
     } catch (err) {
       setCloudTestStatus((prev) => ({
         ...prev,
-        [pid]: { testing: false, ok: false, msg: String(err) },
+        [pid]: { testing: false, ok: false, kind: "network_error", msg: String(err) },
       }));
     }
   };
@@ -670,7 +742,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                         onClick={() => setSelectedCloud(p.id)}
                         className={`param-pill ${selectedCloud === p.id ? "active" : ""}`}
                       >
-                        {p.name} {configuredMap[p.id] ? "✓" : ""}
+                        {p.name} {formatProviderTabBadge(configuredMap[p.id], cloudTestStatus[p.id])}
                       </button>
                     ))}
                   </div>
@@ -722,7 +794,15 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                           </button>
                         </div>
                         {testState?.msg && (
-                          <div className="font-mono" style={{ fontSize: "11px", color: testState.ok ? "#2dd4bf" : "#fb7185" }}>
+                          <div
+                            role="status"
+                            className="font-mono"
+                            style={{
+                              fontSize: "11px",
+                              color: testState.ok === true ? "#2dd4bf" : testState.ok === false ? "#fb7185" : "#94a3b8",
+                              wordBreak: "break-word",
+                            }}
+                          >
                             {testState.msg}
                           </div>
                         )}
@@ -800,8 +880,20 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               <div className="onboarding-subcard">
                 <div className="onboarding-subcard-head">
                   <span className="control-name">Starter Companion & Offline Voice</span>
-                  <span className={`status-badge ${initialState?.voice_ready?.kokoro_ready ? "operational" : "partial"}`}>
-                    {initialState?.voice_ready?.kokoro_ready ? "Kokoro Voice Ready" : "Voice Weights Optional"}
+                  <span
+                    className={`status-badge ${
+                      voicePacks.some(
+                        (p) => (p.id === "kokoro_neural" || p.id === "piper_en_us") && p.installed,
+                      ) || initialState?.voice_ready?.kokoro_ready
+                        ? "operational"
+                        : "partial"
+                    }`}
+                  >
+                    {voicePacks.some(
+                      (p) => (p.id === "kokoro_neural" || p.id === "piper_en_us") && p.installed,
+                    ) || initialState?.voice_ready?.kokoro_ready
+                      ? "Voice Ready"
+                      : "Built-in SAPI5 (0 MB)"}
                   </span>
                 </div>
                 <div className="onboarding-companion-row">
@@ -823,6 +915,110 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       </div>
                     </button>
                   ))}
+                </div>
+                <div style={{ marginTop: "12px", display: "grid", gap: "8px" }}>
+                  <div className="param-title">Optional Offline Voice Packs (Choose Now or Later)</div>
+                  {voicePacks
+                    .filter(
+                      (p) =>
+                        p.id === "builtin_sapi5" ||
+                        p.id === "kokoro_neural" ||
+                        p.id === "piper_en_us",
+                    )
+                    .map((pack) => {
+                      const isInstalling = installingPackId === pack.id;
+                      const sizeLabel = pack.size_mb > 0 ? `~${pack.size_mb} MB` : "0 MB";
+                      return (
+                        <div
+                          key={pack.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: "12px",
+                            padding: "8px 10px",
+                            borderRadius: "8px",
+                            border: "1px solid rgba(148, 163, 184, 0.18)",
+                            background: "rgba(15, 23, 42, 0.45)",
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                              <span style={{ fontSize: "13px", fontWeight: 600 }}>{pack.name}</span>
+                              <span className="font-mono" style={{ fontSize: "11px", opacity: 0.78 }}>
+                                {sizeLabel}
+                              </span>
+                              {pack.recommended && (
+                                <span className="status-badge operational" style={{ fontSize: "10px", padding: "1px 6px" }}>
+                                  Recommended
+                                </span>
+                              )}
+                            </div>
+                            <div className="control-sub" style={{ fontSize: "11px", marginTop: "2px" }}>
+                              {pack.description}
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
+                            {pack.installed ? (
+                              <>
+                                <span className="status-badge operational">Ready</span>
+                                {pack.active && (
+                                  <span className="font-mono" style={{ fontSize: "11px", color: "#2dd4bf" }}>
+                                    Active
+                                  </span>
+                                )}
+                              </>
+                            ) : pack.downloadable ? (
+                              <button
+                                type="button"
+                                className="provider-action-btn"
+                                disabled={installingPackId !== null}
+                                onClick={() => void handleInstallVoicePack(pack.id)}
+                              >
+                                {isInstalling ? "Installing..." : "Download"}
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  {installingPackId && voicePackProgress && (
+                    <div style={{ display: "grid", gap: "4px" }}>
+                      <div className="font-mono" style={{ fontSize: "11px", color: "#22d3ee" }}>
+                        {formatVoicePackProgress(voicePackProgress)}
+                      </div>
+                      {typeof voicePackProgress.percent === "number" && (
+                        <div
+                          style={{
+                            height: "4px",
+                            borderRadius: "999px",
+                            background: "rgba(148, 163, 184, 0.2)",
+                            overflow: "hidden",
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: `${Math.max(0, Math.min(100, voicePackProgress.percent))}%`,
+                              height: "100%",
+                              background: "#22d3ee",
+                              transition: "width 150ms linear",
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {voicePackNotice && (
+                    <div
+                      className="font-mono"
+                      style={{
+                        fontSize: "11px",
+                        color: voicePackNotice.toLowerCase().includes("failed") ? "#fb7185" : "#2dd4bf",
+                      }}
+                    >
+                      {voicePackNotice}
+                    </div>
+                  )}
                 </div>
                 <div className="control-sub" style={{ marginTop: "8px" }}>
                   Hold <code>Ctrl+Shift+Space</code> (or summon with <code>Ctrl+Space</code>) anytime for push-to-talk voice.
@@ -861,6 +1057,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   )}
                 </div>
                 <div><strong>Companion:</strong> {companionId.charAt(0).toUpperCase() + companionId.slice(1)}</div>
+                <div><strong>Voice Engine:</strong> {summarizeSelectedVoice(voicePacks, activeVoiceProvider)}</div>
               </div>
             </div>
           )}

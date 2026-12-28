@@ -13,6 +13,7 @@ import math
 import re
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -106,7 +107,7 @@ class LatencyTelemetry:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> TurnTelemetry:
         """Initializes tracking for a new conversational turn."""
-        tid = turn_id or f"turn-{int(time.time() * 1000)}"
+        tid = turn_id or f"turn-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
         telemetry = TurnTelemetry(
             turn_id=tid,
             interaction_type=interaction_type,

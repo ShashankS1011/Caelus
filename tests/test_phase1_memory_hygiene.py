@@ -120,14 +120,16 @@ async def test_compactor_3stage_non_destructive_and_dynamic_budget(tmp_path: Pat
         ChatMessage(role=Role.SYSTEM, content="System"),
         ChatMessage(role=Role.USER, content="Older question one about architecture and specs"),
         ChatMessage(role=Role.ASSISTANT, content="Older answer one with details"),
+        ChatMessage(role=Role.USER, content="Latest question"),
         ChatMessage(role=Role.ASSISTANT, content=None, tool_calls=[tc]),
         ChatMessage(role=Role.TOOL, content=huge_tool, name="read_file", tool_call_id="call-big"),
-        ChatMessage(role=Role.USER, content="Latest question"),
     ]
 
     projected, _ = await compactor.compact(messages, budget_override=200, session_id="sess-summary")
     # Original list remains untouched (non-destructive)
-    assert messages[4].content == huge_tool
+    assert messages[5].content == huge_tool
+    assert projected[0].role == Role.SYSTEM
+    assert projected[1].role == Role.USER
     assert any("micro-compacted" in (m.content or "") for m in projected if m.role == Role.TOOL)
 
     summary_row = await store.load_session_summary("sess-summary")

@@ -743,7 +743,13 @@ _VK_MAP: Dict[str, int] = {
     "home": 0x24,
     "end": 0x23,
     "pgup": 0x21,
+    "pageup": 0x21,
     "pgdn": 0x22,
+    "pagedown": 0x22,
+    "=": 0xBB,
+    "plus": 0xBB,
+    "-": 0xBD,
+    "minus": 0xBD,
 }
 for _fn in range(1, 13):
     _VK_MAP[f"f{_fn}"] = 0x6F + _fn

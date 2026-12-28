@@ -5,6 +5,12 @@
 import React, { useState, useEffect } from "react";
 import { IconLock, IconSpark, IconCloud } from "../../ui/Icons";
 import type { CloudProviderId } from "../../onboarding/OnboardingFlow";
+import {
+  classifyCloudTestResult,
+  formatProviderTabBadge,
+  shouldShowLocalOnlyCloudWarning,
+  type CloudTestUiState,
+} from "../../../utils/cloudProviderUi";
 
 interface ModelsPageProps {
   gatewayPolicy: string;
@@ -94,7 +100,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
 
   const [pendingConsentPolicy, setPendingConsentPolicy] = useState<string | null>(null);
   const [ollamaResult, setOllamaResult] = useState<ProviderTestResult>({ testing: false, status: "idle" });
-  const [cloudResult, setCloudResult] = useState<ProviderTestResult>({ testing: false, status: "idle" });
+  const [cloudTestStatus, setCloudTestStatus] = useState<Record<string, CloudTestUiState>>({});
 
   const [temperature, setTemperature] = useState(0.7);
   const [contextWindow, setContextWindow] = useState("4K");
@@ -395,51 +401,48 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
   };
 
   const handleSaveAndTestCloud = async () => {
-    setCloudResult({ testing: true, status: "idle" });
-    const startTime = performance.now();
+    const pid = activeCloudProvider;
+    const enteredKey = apiKeyDraft.trim();
+    setCloudTestStatus((prev) => ({
+      ...prev,
+      [pid]: { testing: true, msg: "Validating..." },
+    }));
     try {
       if (!isTauri) {
-        setCloudResult({ testing: false, status: "online", latencyMs: 60, message: "Preview mode ready" });
+        setCloudTestStatus((prev) => ({
+          ...prev,
+          [pid]: { testing: false, ok: true, kind: "ok", msg: "Preview mode ready" },
+        }));
         return;
       }
       const { invoke } = await import("@tauri-apps/api/core");
-      if (apiKeyDraft.trim()) {
-        await invoke("set_api_key", { provider: activeCloudProvider, apiKey: apiKeyDraft.trim() });
-        setConfiguredMap((prev) => ({ ...prev, [activeCloudProvider]: true }));
-        setApiKeyDraft("");
+      if (enteredKey) {
+        await invoke("set_api_key", { provider: pid, apiKey: enteredKey });
+        setConfiguredMap((prev) => ({ ...prev, [pid]: true }));
       }
       await invoke("set_cloud_provider", {
-        provider: activeCloudProvider,
-        model: cloudModels[activeCloudProvider] || null,
-        baseUrl: activeCloudProvider === "freellmapi" ? freeLlmBaseUrl : null,
+        provider: pid,
+        model: cloudModels[pid] || null,
+        baseUrl: pid === "freellmapi" ? freeLlmBaseUrl : null,
       });
       const res = await invoke<{ status: string; message?: string; model_count?: number }>(
         "test_cloud_provider",
         {
-          provider: activeCloudProvider,
-          model: cloudModels[activeCloudProvider] || null,
-          baseUrl: activeCloudProvider === "freellmapi" ? freeLlmBaseUrl : null,
+          provider: pid,
+          model: cloudModels[pid] || null,
+          baseUrl: pid === "freellmapi" ? freeLlmBaseUrl : null,
         }
       );
-      const elapsed = Math.round(performance.now() - startTime);
-      const ok = res.status === "online";
-      setCloudResult({
-        testing: false,
-        status: ok ? "online" : "offline",
-        latencyMs: elapsed,
-        message: ok
-          ? `Authenticated (${res.model_count ?? 1} model(s) visible)`
-          : (res.message || "Cloud test failed"),
-        checkedAt: new Date().toLocaleTimeString(),
-      });
+      const uiState = classifyCloudTestResult(res);
+      if (uiState.ok === true && enteredKey) {
+        setApiKeyDraft("");
+      }
+      setCloudTestStatus((prev) => ({ ...prev, [pid]: uiState }));
     } catch (err) {
-      setCloudResult({
-        testing: false,
-        status: "offline",
-        latencyMs: Math.round(performance.now() - startTime),
-        message: String(err),
-        checkedAt: new Date().toLocaleTimeString(),
-      });
+      setCloudTestStatus((prev) => ({
+        ...prev,
+        [pid]: { testing: false, ok: false, kind: "network_error", msg: String(err) },
+      }));
     }
   };
 
@@ -463,6 +466,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
   };
 
   const activeProviderMeta = CLOUD_PROVIDER_DEFS.find((p) => p.id === activeCloudProvider) || CLOUD_PROVIDER_DEFS[0];
+  const activeTestState = cloudTestStatus[activeCloudProvider];
   const [showAdvancedTuning, setShowAdvancedTuning] = useState(false);
 
   return (
@@ -790,11 +794,10 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                             className={`param-pill ${activeCloudProvider === p.id ? "active" : ""}`}
                             onClick={() => {
                               setActiveCloudProvider(p.id);
-                              setCloudResult({ testing: false, status: "idle" });
                               setApiKeyDraft("");
                             }}
                           >
-                            {p.name} {configuredMap[p.id] ? "✓" : ""}
+                            {p.name} {formatProviderTabBadge(configuredMap[p.id], cloudTestStatus[p.id])}
                           </button>
                         ))}
                       </div>
@@ -838,27 +841,69 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                       />
                       <button
                         className="provider-action-btn"
-                        disabled={cloudResult.testing}
+                        disabled={activeTestState?.testing}
                         onClick={() => void handleSaveAndTestCloud()}
                       >
-                        {cloudResult.testing ? "Testing..." : "Save & Test"}
+                        {activeTestState?.testing ? "Testing..." : "Save & Test"}
                       </button>
                     </div>
 
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "11.5px" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "8px", fontSize: "11.5px" }}>
                       <span className="font-mono" style={{ opacity: 0.7 }}>
                         Host: {activeCloudProvider === "freellmapi" ? freeLlmBaseUrl : activeProviderMeta.hostLabel}
                         {configuredMap[activeCloudProvider] ? " · Keyring: Configured" : " · Keyring: Not set"}
                       </span>
-                      {cloudResult.message && (
+                      {activeTestState?.msg && (
                         <span
+                          role="status"
                           className="font-mono"
-                          style={{ color: cloudResult.status === "online" ? "#2dd4bf" : "#fb7185" }}
+                          style={{
+                            color: activeTestState.ok === true ? "#2dd4bf" : activeTestState.ok === false ? "#fb7185" : "#94a3b8",
+                            wordBreak: "break-word",
+                          }}
                         >
-                          {cloudResult.message}
+                          {activeTestState.msg}
                         </span>
                       )}
                     </div>
+
+                    {shouldShowLocalOnlyCloudWarning(activePolicy, activeTestState) && (
+                      <div
+                        role="alert"
+                        style={{
+                          marginTop: "4px",
+                          padding: "10px 12px",
+                          borderRadius: "8px",
+                          border: "1px solid rgba(251, 191, 36, 0.45)",
+                          background: "rgba(120, 53, 15, 0.22)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "8px",
+                          fontSize: "12px",
+                          color: "#fde68a",
+                        }}
+                      >
+                        <span>
+                          Connected, but Routing Policy is currently Local Only — chat will not use this Cloud API until you switch.
+                        </span>
+                        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="provider-action-btn"
+                            onClick={() => void commitPolicyChange("auto_fallback")}
+                          >
+                            Switch to Hybrid (Auto Fallback)
+                          </button>
+                          <button
+                            type="button"
+                            className="provider-action-btn"
+                            onClick={() => void commitPolicyChange("cloud_only")}
+                          >
+                            Switch to Cloud Only
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </td>
               </tr>

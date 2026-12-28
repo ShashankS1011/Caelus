@@ -32,8 +32,11 @@ TRUNCATE_EXISTING = 5
 FILE_ATTRIBUTE_NORMAL = 0x00000080
 FILE_ATTRIBUTE_DIRECTORY = 0x00000010
 FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 FILE_DISPOSITION_INFO_CLASS = 4
+ERROR_ALREADY_EXISTS = 183
+INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 FILE_NAME_NORMALIZED = 0x0
 VOLUME_NAME_DOS = 0x0
@@ -41,6 +44,21 @@ VOLUME_NAME_DOS = 0x0
 
 class FILE_DISPOSITION_INFO(ctypes.Structure):
     _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+
+class BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", wintypes.FILETIME),
+        ("ftLastAccessTime", wintypes.FILETIME),
+        ("ftLastWriteTime", wintypes.FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    ]
 
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 IO_REPARSE_TAG_SYMLINK = 0xA000000C
@@ -112,6 +130,15 @@ if sys.platform == "win32":
         wintypes.DWORD,
     ]
     kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
+
+    kernel32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(BY_HANDLE_FILE_INFORMATION),
+    ]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+
+    kernel32.SetEndOfFile.argtypes = [wintypes.HANDLE]
+    kernel32.SetEndOfFile.restype = wintypes.BOOL
 else:
     kernel32 = None
 
@@ -281,6 +308,29 @@ class WindowsPathGuard:
             if DOS_DEVICE_RE.match(part):
                 raise PathSecurityViolationError(f"Path targets reserved DOS device name: '{part}'.")
 
+    def _reject_dangling_or_escaping_reparse_ancestors(self, path: Path, original_str: str) -> None:
+        """Fail closed if path or any lexically existing ancestor is a dangling or escaping reparse point."""
+        curr = Path(os.path.normpath(str(path)))
+        while True:
+            curr_str = str(curr)
+            if os.path.lexists(curr_str):
+                is_reparse, tag = self._is_reparse_point(curr_str)
+                if is_reparse:
+                    if not os.path.exists(curr_str):
+                        tag_str = hex(tag) if tag is not None else "unknown"
+                        raise PathSecurityViolationError(
+                            f"Path '{original_str}' traverses a dangling symlink or broken reparse point "
+                            f"at '{curr_str}' (tag: {tag_str})."
+                        )
+                    resolved_str = self._clean_extended_prefix(os.path.realpath(curr_str))
+                    if not any(self.is_contained_within(resolved_str, root) for root in self.allowed_roots):
+                        raise PathSecurityViolationError(
+                            f"Target path '{original_str}' resolves outside approved workspace ({self.workspace_root})."
+                        )
+            if curr == curr.parent:
+                break
+            curr = curr.parent
+
     def canonicalize(self, path_str: str) -> Path:
         """Resolves target path to its true canonical physical destination, dereferencing symlinks and junctions."""
         self._validate_syntax(path_str)
@@ -291,7 +341,7 @@ class WindowsPathGuard:
             parts = raw_path.parts
             if ws_name and len(parts) > 1 and parts[0].lower() == ws_name.lower():
                 nested = self.workspace_root / raw_path
-                if not nested.exists():
+                if not os.path.lexists(str(nested)):
                     raw_path = Path(*parts[1:])
             candidate = self.workspace_root / raw_path
         else:
@@ -303,16 +353,20 @@ class WindowsPathGuard:
             resolved_str = os.path.realpath(str(candidate))
             canonical = Path(self._clean_extended_prefix(resolved_str))
         else:
-            # For nonexistent target paths (e.g. creating a new file or directory),
-            # walk up to find the nearest existing ancestor, canonicalize that ancestor,
-            # and verify the relative non-existent tail.
+            # For nonexistent target paths (or dangling symlinks / broken junctions),
+            # stop at the first lexically existing component rather than skipping past a broken link.
             curr = candidate
             missing_parts = []
-            while not curr.exists() and curr != curr.parent:
+            while not os.path.lexists(str(curr)) and curr != curr.parent:
                 missing_parts.append(curr.name)
                 curr = curr.parent
 
-            if not curr.exists():
+            if not os.path.lexists(str(curr)):
+                raise PathSecurityViolationError(f"Unverifiable path: ancestor directory does not exist for '{path_str}'.")
+
+            self._reject_dangling_or_escaping_reparse_ancestors(curr, path_str)
+
+            if not os.path.exists(str(curr)):
                 raise PathSecurityViolationError(f"Unverifiable path: ancestor directory does not exist for '{path_str}'.")
 
             canonical_ancestor = Path(self._clean_extended_prefix(os.path.realpath(str(curr))))
@@ -472,33 +526,98 @@ class WindowsPathGuard:
         return os.path.abspath(path_str)
 
     @staticmethod
-    def _check_ancestor_reparse_points(directory_path: str) -> None:
-        """Inspects directory and all ancestor directories for untrusted reparse points.
+    def _is_valid_handle(handle: Optional[int]) -> bool:
+        return handle not in (None, 0, -1, INVALID_HANDLE_VALUE, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF)
 
-        Rejects IO_REPARSE_TAG_MOUNT_POINT (NTFS junctions) and IO_REPARSE_TAG_SYMLINK.
-        """
-        if kernel32 is None:
-            return
+    @classmethod
+    def _is_reparse_point(cls, path_str: str) -> Tuple[bool, Optional[int]]:
+        """Returns (is_symlink_or_reparse, reparse_tag) without following the leaf."""
+        norm_path = os.path.normpath(path_str)
+        tag: Optional[int] = None
+        try:
+            is_link = os.path.islink(norm_path)
+        except OSError:
+            is_link = False
 
-        curr = os.path.abspath(directory_path)
+        if kernel32 is not None:
+            attrs = kernel32.GetFileAttributesW(norm_path)
+            has_attr = attrs != INVALID_FILE_ATTRIBUTES and bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+            if is_link or has_attr:
+                wfd = WIN32_FIND_DATAW()
+                h_find = kernel32.FindFirstFileW(norm_path, ctypes.byref(wfd))
+                if cls._is_valid_handle(h_find):
+                    if wfd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                        tag = int(wfd.dwReserved0)
+                    kernel32.FindClose(h_find)
+                return True, tag
+            return False, None
+
+        if is_link:
+            return True, None
+        try:
+            st = os.lstat(norm_path)
+            if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                return True, getattr(st, "st_reparse_tag", None)
+        except OSError:
+            pass
+        return False, None
+
+    @staticmethod
+    def _is_untrusted_reparse(path_str: str, tag: Optional[int]) -> bool:
+        """Returns True for symlinks, mount points, unreadable tags, or dangling reparse points."""
+        if tag is None or tag in (IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK):
+            return True
+        try:
+            if os.path.islink(path_str):
+                return True
+        except OSError:
+            return True
+        return not os.path.exists(path_str)
+
+    @classmethod
+    def _check_ancestor_reparse_points(cls, directory_path: str) -> None:
+        """Inspects directory and all lexically existing ancestors for untrusted or dangling reparse points."""
+        curr = os.path.normpath(os.path.abspath(directory_path))
         while curr:
-            if os.path.exists(curr):
-                attrs = kernel32.GetFileAttributesW(curr)
-                if attrs != 0xFFFFFFFF and (attrs & FILE_ATTRIBUTE_REPARSE_POINT):
-                    wfd = WIN32_FIND_DATAW()
-                    hFind = kernel32.FindFirstFileW(curr, ctypes.byref(wfd))
-                    if hFind != INVALID_HANDLE_VALUE and hFind != 0:
-                        reparse_tag = wfd.dwReserved0
-                        kernel32.FindClose(hFind)
-                        if reparse_tag in (IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK):
-                            raise PathSecurityViolationError(
-                                f"Parent directory component '{curr}' contains an untrusted reparse point "
-                                f"(tag: {hex(reparse_tag)})."
-                            )
+            if os.path.lexists(curr):
+                is_reparse, reparse_tag = cls._is_reparse_point(curr)
+                if is_reparse and cls._is_untrusted_reparse(curr, reparse_tag):
+                    tag_str = hex(reparse_tag) if reparse_tag is not None else "unknown"
+                    raise PathSecurityViolationError(
+                        f"Parent directory component '{curr}' contains an untrusted reparse point "
+                        f"(tag: {tag_str})."
+                    )
             parent = os.path.dirname(curr)
             if parent == curr:
                 break
             curr = parent
+
+    @classmethod
+    def _cleanup_new_file(
+        cls,
+        full_path: str,
+        file_info: Optional[BY_HANDLE_FILE_INFORMATION] = None,
+    ) -> None:
+        """Deletes a newly created regular file only if it is neither a reparse point nor a hardlink."""
+        if not os.path.lexists(full_path):
+            return
+        is_reparse, _ = cls._is_reparse_point(full_path)
+        if is_reparse:
+            return
+        if file_info is not None:
+            if file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT or file_info.nNumberOfLinks > 1:
+                return
+        else:
+            try:
+                st = os.lstat(full_path)
+                if st.st_nlink > 1 or (getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
+                    return
+            except OSError:
+                return
+        try:
+            kernel32.DeleteFileW(full_path)
+        except Exception:
+            pass
 
     def create_sandboxed_file_handle(self, target_path: str | Path, access_mode: str = "r") -> int:
         """Opens or creates a file within the authorized workspace using a handle-first verification protocol.
@@ -562,8 +681,15 @@ class WindowsPathGuard:
                 f"Parent directory '{parent_dir}' of target '{target_str}' is outside authorized workspace ({self.workspace_root})."
             )
 
-        # Check for untrusted reparse points in parent and ancestors
+        # Check for untrusted or dangling reparse points in parent, ancestors, and leaf
         self._check_ancestor_reparse_points(parent_dir)
+        if os.path.lexists(full_path):
+            is_leaf_reparse, leaf_tag = self._is_reparse_point(full_path)
+            if is_leaf_reparse and self._is_untrusted_reparse(full_path, leaf_tag):
+                tag_str = hex(leaf_tag) if leaf_tag is not None else "unknown"
+                raise PathSecurityViolationError(
+                    f"Target path '{target_str}' is an untrusted symlink or reparse point (tag: {tag_str})."
+                )
 
         # Pre-open check for sensitive targets
         violation = self.check_sensitive_path(Path(full_path), original_str=target_str, relative_to=matching_root)
@@ -572,17 +698,21 @@ class WindowsPathGuard:
                 f"Access to protected path '{target_str}' is strictly prohibited: {violation}."
             )
 
-        # Parse access mode
+        # Parse access mode; write-truncating modes use OPEN_ALWAYS and truncate only after handle verification.
         mode_str = access_mode.lower().strip()
+        is_mutating = True
+        should_truncate = False
         if mode_str in ("r", "read", "rb"):
             desired_access = GENERIC_READ
             creation_disposition = OPEN_EXISTING
             share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-        elif mode_str in ("w", "write", "wb"):
+            is_mutating = False
+        elif mode_str in ("w", "write", "wb", "wt"):
             desired_access = GENERIC_WRITE
-            creation_disposition = CREATE_ALWAYS
+            creation_disposition = OPEN_ALWAYS
             share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE
-        elif mode_str in ("a", "append", "ab"):
+            should_truncate = True
+        elif mode_str in ("a", "append", "ab", "at"):
             desired_access = GENERIC_WRITE | FILE_APPEND_DATA
             creation_disposition = OPEN_ALWAYS
             share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE
@@ -590,10 +720,11 @@ class WindowsPathGuard:
             desired_access = GENERIC_READ | GENERIC_WRITE
             creation_disposition = OPEN_EXISTING
             share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE
-        elif mode_str in ("w+", "wb+", "w+b"):
+        elif mode_str in ("w+", "wb+", "w+b", "wt+", "w+t"):
             desired_access = GENERIC_READ | GENERIC_WRITE
-            creation_disposition = CREATE_ALWAYS
+            creation_disposition = OPEN_ALWAYS
             share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE
+            should_truncate = True
         elif mode_str in ("a+", "ab+", "a+b", "rw"):
             desired_access = GENERIC_READ | GENERIC_WRITE
             creation_disposition = OPEN_ALWAYS
@@ -604,12 +735,12 @@ class WindowsPathGuard:
         if kernel32 is None:
             raise RuntimeError("WindowsPathGuard handle-first operations require Windows (kernel32).")
 
-        # Record whether file existed prior to CreateFileW
-        existed_before = os.path.exists(full_path)
+        # Record lexical existence prior to CreateFileW so dangling links are never misclassified as new.
+        existed_before = os.path.lexists(full_path)
 
-        # 2. Handle Creation
+        # 2. Handle Creation (open reparse points directly so CreateFileW never follows a swapped leaf link)
         is_directory = os.path.isdir(full_path)
-        flags = FILE_FLAG_BACKUP_SEMANTICS if is_directory else FILE_ATTRIBUTE_NORMAL
+        flags = (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) if is_directory else FILE_FLAG_OPEN_REPARSE_POINT
 
         hTarget = kernel32.CreateFileW(
             full_path,
@@ -620,20 +751,29 @@ class WindowsPathGuard:
             flags,
             None,
         )
+        last_err = ctypes.get_last_error()
 
-        # Check handle validity
-        # INVALID_HANDLE_VALUE on 64-bit Windows is -1 or 0xFFFFFFFFFFFFFFFF
-        if hTarget is None or hTarget == 0 or hTarget == -1 or hTarget == 0xFFFFFFFFFFFFFFFF or hTarget == 0xFFFFFFFF:
-            err = ctypes.get_last_error()
-            raise OSError(err, f"CreateFileW failed for '{full_path}' with Win32 error {err}.")
+        if not self._is_valid_handle(hTarget):
+            raise OSError(last_err, f"CreateFileW failed for '{full_path}' with Win32 error {last_err}.")
 
-        # 3 & 4. Handle-first physical path + boundary verification
+        created_new_file = (not existed_before) and (last_err != ERROR_ALREADY_EXISTS)
+
+        # 3 & 4. Handle-first reparse/hardlink + physical path + boundary verification
         self._verify_opened_handle(
             hTarget,
             full_path,
             target_str,
-            cleanup_new_file=not existed_before,
+            cleanup_new_file=created_new_file,
+            reject_hardlinks=is_mutating,
         )
+
+        # Truncate only after all handle verification checks succeed.
+        if should_truncate:
+            if not kernel32.SetEndOfFile(hTarget):
+                trunc_err = ctypes.get_last_error()
+                kernel32.CloseHandle(hTarget)
+                raise OSError(trunc_err, f"SetEndOfFile failed for '{full_path}' with Win32 error {trunc_err}.")
+
         return int(hTarget)
 
     def _verify_opened_handle(
@@ -642,8 +782,38 @@ class WindowsPathGuard:
         full_path: str,
         target_str: str,
         cleanup_new_file: bool = False,
+        reject_hardlinks: bool = False,
     ) -> Path:
-        """Verifies physical handle path via GetFinalPathNameByHandleW; closes & raises on violation."""
+        """Verifies handle attributes, link count, and physical path; closes & raises on violation."""
+        file_info = BY_HANDLE_FILE_INFORMATION()
+        if not kernel32.GetFileInformationByHandle(hTarget, ctypes.byref(file_info)):
+            err = ctypes.get_last_error()
+            kernel32.CloseHandle(hTarget)
+            if cleanup_new_file:
+                self._cleanup_new_file(full_path, file_info=None)
+            logger.error(f"[SECURITY ALERT] GetFileInformationByHandle failed for '{full_path}': Win32 error {err}")
+            raise PathSecurityViolationError(
+                f"Fail-closed: could not inspect handle information for '{full_path}' (Win32 error {err})."
+            )
+
+        if file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            kernel32.CloseHandle(hTarget)
+            logger.error(f"[SECURITY ALERT] Refused handle to reparse point '{full_path}'.")
+            raise PathSecurityViolationError(
+                f"Access to path '{target_str}' failed handle-first post-open verification: target is a reparse point."
+            )
+
+        if reject_hardlinks and file_info.nNumberOfLinks > 1:
+            kernel32.CloseHandle(hTarget)
+            logger.error(
+                f"[SECURITY ALERT] Refused mutating handle to hardlinked file '{full_path}' "
+                f"(nNumberOfLinks={file_info.nNumberOfLinks})."
+            )
+            raise PathSecurityViolationError(
+                f"Access to path '{target_str}' failed handle-first post-open verification: "
+                f"hardlinked files ({file_info.nNumberOfLinks} links) cannot be opened for mutation."
+            )
+
         buf = ctypes.create_unicode_buffer(32768)
         res = kernel32.GetFinalPathNameByHandleW(
             hTarget,
@@ -655,8 +825,8 @@ class WindowsPathGuard:
         if res == 0:
             err = ctypes.get_last_error()
             kernel32.CloseHandle(hTarget)
-            if cleanup_new_file and os.path.exists(full_path):
-                kernel32.DeleteFileW(full_path)
+            if cleanup_new_file:
+                self._cleanup_new_file(full_path, file_info=file_info)
             logger.error(f"[SECURITY ALERT] GetFinalPathNameByHandleW failed for '{full_path}': Win32 error {err}")
             raise PathSecurityViolationError(
                 f"Fail-closed: could not verify physical path for handle '{full_path}' (Win32 error {err})."
@@ -680,11 +850,8 @@ class WindowsPathGuard:
 
         if post_violation:
             kernel32.CloseHandle(hTarget)
-            if cleanup_new_file and os.path.exists(full_path):
-                try:
-                    kernel32.DeleteFileW(full_path)
-                except Exception:
-                    pass
+            if cleanup_new_file:
+                self._cleanup_new_file(full_path, file_info=file_info)
             logger.error(f"[SECURITY ALERT] Handle-first security violation: {post_violation}")
             raise PathSecurityViolationError(
                 f"Access to path '{target_str}' failed handle-first post-open verification: {post_violation}."

@@ -11,10 +11,12 @@ import asyncio
 import contextvars
 import json
 import logging
+import math
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple, Union
@@ -54,6 +56,72 @@ from caelus.win32_types import configure_advapi32, configure_kernel32, configure
 logger = logging.getLogger(__name__)
 _MAX_SESSION_SNAPSHOTS = 64
 _MAX_BG_EXTRACT_TASKS = 16
+_VALID_TTS_PROVIDERS: Tuple[str, ...] = ("builtin", "piper", "cosyvoice")
+_LOOPBACK_TTS_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_PTT_STOP_GRACE_SEC = 2.0
+_VOICE_STOP_CANCEL_TIMEOUT_SEC = 3.0
+
+
+def _normalize_tts_provider(raw: Any) -> str:
+    val = str(raw or "builtin").strip().lower()
+    return val if val in _VALID_TTS_PROVIDERS else "builtin"
+
+
+def _normalize_loopback_host(raw: Any) -> str:
+    host = str(raw or "").strip().lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return host
+
+
+def _decode_wav_to_int16(wav_bytes: bytes) -> tuple[bytes, int]:
+    """Decode 16-bit PCM mono/stereo WAV bytes into mono int16 PCM and sample rate."""
+    import array
+    import io
+    import wave
+
+    if not wav_bytes:
+        raise ValueError("Empty WAV audio payload.")
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sample_rate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(f"Invalid WAV audio payload: {exc}") from exc
+    if sampwidth != 2:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth * 8}-bit (expected 16-bit PCM).")
+    if sample_rate <= 0:
+        raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
+    if nchannels == 1:
+        return frames, int(sample_rate)
+    if nchannels == 2:
+        samples = array.array("h")
+        samples.frombytes(frames)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        mono = array.array("h", ((samples[i] + samples[i + 1]) // 2 for i in range(0, len(samples) - 1, 2)))
+        if sys.byteorder != "little":
+            mono.byteswap()
+        return mono.tobytes(), int(sample_rate)
+    raise ValueError(f"Unsupported WAV channel count: {nchannels} (expected mono or stereo).")
+
+
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    """Return True if callable (or its Mock side_effect) accepts keyword argument `name`."""
+    import inspect
+
+    side_effect = getattr(fn, "side_effect", None)
+    target = side_effect if callable(side_effect) else fn
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 _ACTIVE_TURN_SESSION_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "_ACTIVE_TURN_SESSION_ID",
     default=None,
@@ -81,6 +149,7 @@ _PROJECT_ONLY_TOOLS = frozenset({
     "run_build_tests",
     "powershell_exec",
     "request_tools",
+    "run_swarm",
 })
 
 _GENERAL_CHAT_EXCLUDED_TOOLS = _PROJECT_ONLY_TOOLS | frozenset({
@@ -123,31 +192,7 @@ def _extract_explicit_remember_statement(text: str) -> Optional[str]:
     return body or None
 
 
-_INSTANT_HOTKEY_COMMANDS: Dict[str, Tuple[List[str], str]] = {
-    "next tab": (["ctrl", "tab"], "Switched to next tab"),
-    "previous tab": (["ctrl", "shift", "tab"], "Switched to previous tab"),
-    "prev tab": (["ctrl", "shift", "tab"], "Switched to previous tab"),
-    "new tab": (["ctrl", "t"], "Opened a new tab"),
-    "reopen tab": (["ctrl", "shift", "t"], "Reopened closed tab"),
-    "reopen closed tab": (["ctrl", "shift", "t"], "Reopened closed tab"),
-    "go back": (["alt", "left"], "Navigated back"),
-    "navigate back": (["alt", "left"], "Navigated back"),
-    "go forward": (["alt", "right"], "Navigated forward"),
-    "navigate forward": (["alt", "right"], "Navigated forward"),
-    "refresh page": (["f5"], "Refreshed page"),
-    "reload page": (["f5"], "Refreshed page"),
-    "undo": (["ctrl", "z"], "Undid last action"),
-    "redo": (["ctrl", "y"], "Redid last action"),
-    "save file": (["ctrl", "s"], "Saved active file"),
-    "find on page": (["ctrl", "f"], "Opened find bar"),
-    "scroll to top": (["ctrl", "home"], "Scrolled to top"),
-    "scroll top": (["ctrl", "home"], "Scrolled to top"),
-    "scroll to bottom": (["ctrl", "end"], "Scrolled to bottom"),
-    "scroll bottom": (["ctrl", "end"], "Scrolled to bottom"),
-}
-_INSTANT_SCROLL_RE = re.compile(
-    r"(?:please\s+)?scroll\s+(?:the\s+page\s+)?(up|down|left|right)(?:\s+(\d{1,2})|\s+(?:a\s+bit|a\s+little|slightly|more))?"
-)
+from caelus.agent.instant_commands import InstantCommandMatcher, match_instant_desktop_command
 
 
 def _get_cursor_position_or_center() -> Tuple[int, int]:
@@ -172,28 +217,7 @@ def _get_cursor_position_or_center() -> Tuple[int, int]:
 
 def _match_instant_desktop_command(text: str) -> Optional[Tuple[str, Dict[str, Any], str]]:
     """Matches short, unambiguous imperative desktop commands (never questions)."""
-    raw = (text or "").strip()
-    if not raw or raw.endswith("?"):
-        return None
-    clean = re.sub(r"\s+", " ", raw.lower()).rstrip(".! ")
-    clean = re.sub(r"^please\s+", "", clean)
-    if not clean:
-        return None
-    hk = _INSTANT_HOTKEY_COMMANDS.get(clean)
-    if hk is not None:
-        keys, label = hk
-        return ("uia_hotkey", {"keys": list(keys)}, label)
-    m_scroll = _INSTANT_SCROLL_RE.fullmatch(clean)
-    if m_scroll:
-        direction = m_scroll.group(1)
-        clicks = max(1, min(10, int(m_scroll.group(2)))) if m_scroll.group(2) else 3
-        cx, cy = _get_cursor_position_or_center()
-        return (
-            "uia_scroll",
-            {"x": cx, "y": cy, "direction": direction, "clicks": clicks},
-            f"Scrolled {direction}",
-        )
-    return None
+    return match_instant_desktop_command(text, cursor_fn=_get_cursor_position_or_center)
 
 
 def _build_user_message_content(text_content: str, image_data_url: Optional[str]) -> Any:
@@ -278,7 +302,14 @@ def get_user_sid() -> str:
 
     # Subprocess fallback
     try:
-        out = subprocess.check_output(["whoami", "/user"], text=True, stderr=subprocess.DEVNULL)
+        run_kwargs: Dict[str, Any] = {
+            "text": True,
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = _CREATE_NO_WINDOW
+        out = subprocess.check_output(["whoami", "/user"], **run_kwargs)
         for line in out.splitlines():
             parts = line.split()
             if len(parts) >= 2 and parts[-1].startswith("S-1-5-"):
@@ -411,17 +442,22 @@ class _ScopedGatewayProxy:
 
 
 def _resolve_repo_git_commit() -> str:
-    """Returns the short git commit hash of the CAELUS repository."""
-    import subprocess
+    """Returns the short git commit hash of the CAELUS repository, or package version when frozen."""
+    if getattr(sys, "frozen", False):
+        from caelus import __version__
+        return f"v{__version__}"
     try:
         repo_root = Path(__file__).resolve().parents[3]
-        out = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=str(repo_root),
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=1.5,
-        ).strip()
+        run_kwargs: Dict[str, Any] = {
+            "cwd": str(repo_root),
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
+            "text": True,
+            "timeout": 1.5,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = _CREATE_NO_WINDOW
+        out = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], **run_kwargs).strip()
         return out or "unknown"
     except Exception:
         return "unknown"
@@ -451,6 +487,7 @@ class CaelusCoreService:
         self._started_at: Optional[str] = None
         from collections import deque
         self._recent_turn_timelines: deque = deque(maxlen=20)
+        self._instant_matcher = InstantCommandMatcher()
 
         # Subsystems
         try:
@@ -489,6 +526,8 @@ class CaelusCoreService:
                 "overlay_guide",
                 dict(preview) if isinstance(preview, dict) else {"preview": str(preview)},
             )
+        if self.firewall is not None and hasattr(self.firewall, "set_swarm_handler"):
+            self.firewall.set_swarm_handler(self.run_companion_swarm)
 
         self.memory_store = memory_store
         self.embedding_engine: Optional[EmbeddingEngine] = None
@@ -553,6 +592,21 @@ class CaelusCoreService:
         self._session_roles: Dict[str, str] = {}
         self._session_cancel_tokens: Dict[str, Any] = {}
         self.subagent_supervisor: Optional[Any] = None
+        self._v2_lock = threading.Lock()
+        self._voice_status_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._ambient_store: Optional[Any] = None
+        self._workflow_miner: Optional[Any] = None
+        self._tts_registry: Optional[Any] = None
+        self._speak_test_tts: Optional[Any] = None
+        self._speak_test_tts_key: Optional[Tuple[Any, Any, Any]] = None
+        self._event_trigger_engine: Optional[Any] = None
+
+    def _get_v2_lock(self) -> threading.Lock:
+        lock = getattr(self, "_v2_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._v2_lock = lock
+        return lock
 
     def register_event_sink(self, sink: Callable[[str, Dict[str, Any]], Any]) -> None:
         """Registers a callback(event_name, data) for unsolicited daemon push events."""
@@ -730,13 +784,79 @@ class CaelusCoreService:
             )
             for s in specs
         ]
-        parent_tok = self._session_cancel_tokens.get(parent_session_id)
+        parent_tok = getattr(self, "_session_cancel_tokens", {}).get(parent_session_id)
         return await self.subagent_supervisor.delegate_batch(
             task_specs,
             parent_session_id=parent_session_id,
             parent_role_id=active_parent_role,
             parent_cancel_token=parent_tok,
         )
+
+    async def run_companion_swarm(
+        self,
+        tasks: List[Dict[str, Any]],
+        max_concurrency: int = 3,
+        parent_session_id: str = "swarm",
+        on_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    ) -> Dict[str, Any]:
+        """Executes a bounded parallel companion swarm and emits swarm_progress events."""
+        if not isinstance(tasks, list) or not tasks:
+            raise ValueError("tasks must be a non-empty list.")
+        if len(tasks) > 6:
+            raise ValueError(f"tasks count {len(tasks)} exceeds maximum allowed (6).")
+        if self.subagent_supervisor is None:
+            raise RuntimeError("SubagentSupervisor is not initialized. Call start() first.")
+
+        from dataclasses import asdict
+        from inspect import isawaitable
+        from caelus.agent.swarm import CompanionSwarmCoordinator, SwarmWorkerSpec
+
+        specs: List[SwarmWorkerSpec] = []
+        for idx, item in enumerate(tasks):
+            if not isinstance(item, dict):
+                raise ValueError(f"tasks[{idx}] must be an object.")
+            prompt = str(item.get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError(f"tasks[{idx}].prompt must be a non-empty string.")
+            raw_timeout = item.get("timeout_s", 90.0)
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                raise ValueError(f"tasks[{idx}].timeout_s must be a finite number.")
+            timeout_s = float(raw_timeout)
+            if not math.isfinite(timeout_s) or not (0.1 <= timeout_s <= 120.0):
+                raise ValueError(f"tasks[{idx}].timeout_s must be finite and in [0.1, 120.0].")
+            specs.append(
+                SwarmWorkerSpec(
+                    task_id=str(item.get("task_id") or f"task-{idx + 1}"),
+                    companion_id=str(item.get("companion_id") or "satura"),
+                    role_id=str(item.get("role_id") or "companion"),
+                    prompt=prompt,
+                    timeout_s=timeout_s,
+                    allowed_tools=item.get("allowed_tools"),
+                )
+            )
+
+        async def _forward_event(ev: Any) -> None:
+            payload = asdict(ev)
+            self._emit_event("swarm_progress", payload)
+            if on_event is not None:
+                res = on_event(payload)
+                if isawaitable(res):
+                    await res
+
+        bounded_conc = max(1, min(int(max_concurrency), 4))
+        coord = CompanionSwarmCoordinator(
+            supervisor=self.subagent_supervisor,
+            max_concurrency=bounded_conc,
+            on_event=_forward_event,
+            user_name=getattr(getattr(self, "cfg", None), "user_name", "") or "",
+        )
+        parent_tok = getattr(self, "_session_cancel_tokens", {}).get(parent_session_id)
+        result = await coord.run(
+            specs,
+            parent_session_id=parent_session_id,
+            parent_cancel_token=parent_tok,
+        )
+        return asdict(result)
 
     def cancel_active_turn(self, session_id: str, reason: str = "Turn cancelled by user") -> bool:
         """Cancels an active turn's CancellationToken and cascades immediately to child subagents."""
@@ -1400,6 +1520,8 @@ class CaelusCoreService:
                         "overlay_guide",
                         dict(preview) if isinstance(preview, dict) else {"preview": str(preview)},
                     )
+                if hasattr(self.firewall, "set_swarm_handler"):
+                    self.firewall.set_swarm_handler(self.run_companion_swarm)
         except Exception:
             pass
 
@@ -1680,6 +1802,31 @@ class CaelusCoreService:
             except Exception:
                 pass
         self._warmup_task = None
+        for task_obj in (
+            getattr(self, "_model_warmup_task", None),
+            getattr(self, "_ptt_task", None),
+            *list(getattr(self, "_active_plan_tasks", {}).values()),
+        ):
+            if task_obj is None or task_obj.done():
+                continue
+            try:
+                cur_loop = asyncio.get_running_loop()
+                task_loop = task_obj.get_loop()
+                if task_loop is cur_loop:
+                    task_obj.cancel()
+                    try:
+                        await task_obj
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                elif not task_loop.is_closed():
+                    task_loop.call_soon_threadsafe(task_obj.cancel)
+            except Exception:
+                pass
+        self._model_warmup_task = None
+        self._ptt_task = None
+        self._ptt_session_id = None
+        if hasattr(self, "_active_plan_tasks"):
+            self._active_plan_tasks.clear()
         await self._cancel_bg_extract_tasks()
         self.reload_session_snapshot(None)
 
@@ -1746,6 +1893,15 @@ class CaelusCoreService:
                 self.tombstone_ledger.close()
             except Exception as exc:
                 logger.debug("Tombstone ledger close error: %s", exc)
+
+        with self._get_v2_lock():
+            amb_store = self._ambient_store
+            self._ambient_store = None
+        if amb_store is not None:
+            try:
+                await asyncio.to_thread(amb_store.close)
+            except Exception as exc:
+                logger.debug("AmbientTimelineStore close error: %s", exc)
 
         if self.audit_ledger:
             try:
@@ -1957,16 +2113,17 @@ class CaelusCoreService:
         ]
         if chat_mode == "chat":
             parts.append(
-                "Mode: General Conversation Chat. Local project filesystem, shell coding, vault note writing, "
-                "browser/UI automation, and tool discovery tools are disabled in this mode. "
-                "Only read-only memory, Obsidian search/knowledge graph, web fetch (http_fetch), and system metrics tools may be used. "
+                "Mode: General Conversation Chat. Read-only web_search IS available to look up current information online, "
+                "along with read-only memory, Obsidian search/knowledge graph, web fetch (http_fetch), and system metrics tools. "
+                "Local project filesystem, shell coding, vault note writing, browser/UI automation, and tool discovery tools are disabled in this mode. "
                 "If the user asks to inspect, create, or edit project files, write Obsidian vault notes, or drive a browser, "
                 "tell them to start a Project Chat and select a folder (or use the Knowledge page)."
             )
         elif chat_mode == "project":
             parts.append(
                 f"Mode: Project Workspace ({self.cfg.workspace_root}). "
-                "You may use authorized file and coding tools inside this selected project folder."
+                "You may use authorized file and coding tools inside this selected project folder. "
+                "When the user asks for a swarm or parallel agents, call run_swarm to run parallel workers that have workspace file and web_search tools."
             )
         if include_tools:
             parts.append(
@@ -2219,6 +2376,9 @@ class CaelusCoreService:
                     elif isinstance(event, TurnCompleted):
                         self._emit_turn_telemetry(tt_btw, event, session_id=session_id, ephemeral=True)
                     yield event
+            except asyncio.CancelledError:
+                logger.info("Ephemeral turn cancelled: session=%s", session_id)
+                raise
             finally:
                 with self.telemetry._lock:
                     self.telemetry._active_turns.pop(tt_btw.turn_id, None)
@@ -2333,7 +2493,7 @@ class CaelusCoreService:
                 getattr(getattr(self.cfg, "desktop_control", None), "instant_commands_enabled", True)
             )
             instant_cmd = (
-                _match_instant_desktop_command(query)
+                self._instant_matcher.match(query, cursor_fn=_get_cursor_position_or_center)
                 if (
                     not image_data_url
                     and not self.quarantine_mode
@@ -2354,6 +2514,7 @@ class CaelusCoreService:
                         turn_id="instant",
                         role_id=role_policy.id.value,
                     )
+                    self._instant_matcher.record_last(instant_cmd)
                     tool_count = 1
                     reply_text = f"{friendly_label}."
                     if isinstance(inst_res, str):
@@ -2463,6 +2624,7 @@ class CaelusCoreService:
             )
 
             had_error = False
+            was_cancelled = False
             assistant_final_text = ""
             from caelus.agent.orchestrator import CancellationToken
             turn_cancel_token = CancellationToken()
@@ -2493,11 +2655,11 @@ class CaelusCoreService:
                             t for t in selected_tools
                             if (t.get("name", "") if isinstance(t, dict) else getattr(t, "name", "")) not in _GENERAL_CHAT_EXCLUDED_TOOLS
                         ]
-                    if chosen_tier == "local":
+                    if chosen_tier == "local" or turn_policy == RoutingPolicy.LOCAL_ONLY:
                         from caelus.companions.roles import cap_tools_for_local_tier
                         selected_tools = cap_tools_for_local_tier(
                             selected_tools,
-                            tier=chosen_tier,
+                            tier="local",
                             task_intent=tool_intent,
                         )
                     turn_tools_kw: Dict[str, Any] = {"tools": selected_tools}
@@ -2548,6 +2710,18 @@ class CaelusCoreService:
                     elif isinstance(event, TurnError):
                         had_error = True
                     yield event
+            except asyncio.CancelledError:
+                had_error = True
+                was_cancelled = True
+                if not turn_cancel_token.is_cancelled:
+                    turn_cancel_token.cancel("Turn cancelled")
+                if self.subagent_supervisor is not None and hasattr(self.subagent_supervisor, "cancel_children"):
+                    try:
+                        self.subagent_supervisor.cancel_children(session_id, reason="Turn cancelled")
+                    except Exception as cancel_err:
+                        logger.debug("Subagent cancel cascade failed: %s", cancel_err)
+                logger.info("Turn cancelled: session=%s", session_id)
+                raise
             except Exception:
                 had_error = True
                 raise
@@ -2556,11 +2730,15 @@ class CaelusCoreService:
                     self._session_cancel_tokens.pop(session_id, None)
                 with self.telemetry._lock:
                     self.telemetry._active_turns.pop(tt_main.turn_id, None)
-                if had_error:
-                    if history and history[-1] is user_msg:
-                        history.pop()
-                    if retrieved and self.retriever is not None and hasattr(self.retriever, "unmark_surfaced"):
-                        self.retriever.unmark_surfaced(session_id, retrieved)
+                if was_cancelled:
+                    for idx in range(len(history) - 1, -1, -1):
+                        if history[idx] is user_msg:
+                            del history[idx:]
+                            break
+                elif had_error and history and history[-1] is user_msg:
+                    history.pop()
+                if had_error and retrieved and self.retriever is not None and hasattr(self.retriever, "unmark_surfaced"):
+                    self.retriever.unmark_surfaced(session_id, retrieved)
 
             # Strip retrieved context envelope from persisted history so turns never stack envelopes
             if not had_error and retrieved:
@@ -2688,6 +2866,8 @@ class CaelusCoreService:
 
     def health_check(self) -> Dict[str, Any]:
         """Returns structured health diagnostics for the running service daemon."""
+        from caelus import __version__
+
         kg_stats: Dict[str, Any] = {"nodes": 0, "edges": 0}
         if (
             self.memory_store is not None
@@ -2731,13 +2911,30 @@ class CaelusCoreService:
             "repo_head": getattr(self, "_git_commit", "unknown"),
             "started_at": getattr(self, "_started_at", None),
             "recent_turn_timelines": list(getattr(self, "_recent_turn_timelines", [])),
-            "version": "1.1.0",
+            "version": __version__,
         }
 
     def record_turn_timeline(self, timeline: Dict[str, Any]) -> None:
-        """Records a real-path IPC per-turn latency timeline (capped at 20 recent turns)."""
+        """Records a real-path IPC per-turn latency timeline in memory and bounded JSONL."""
+        entry = dict(timeline)
         if hasattr(self, "_recent_turn_timelines"):
-            self._recent_turn_timelines.append(dict(timeline))
+            self._recent_turn_timelines.append(entry)
+        try:
+            logs_dir = Path(self.cfg.data_dir) / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            log_path = logs_dir / "turn_timeline.jsonl"
+            if log_path.exists() and log_path.stat().st_size > 2 * 1024 * 1024:
+                rotated = logs_dir / "turn_timeline.jsonl.old"
+                try:
+                    if rotated.exists():
+                        rotated.unlink()
+                    log_path.replace(rotated)
+                except OSError:
+                    pass
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
     def _rebind_memory_store(self, new_store: SQLiteMemoryStore) -> None:
         """Rebinds all downstream subsystem references after a live backup restore."""
@@ -2770,6 +2967,14 @@ class CaelusCoreService:
             self.procedural_store.memory_store = new_store
         if self.learnings_ledger is not None:
             self.learnings_ledger.memory_store = new_store
+
+    def _rebind_task_storage(self, new_storage: Optional[Any]) -> None:
+        """Rebinds all downstream TaskStorage consumers after a live backup restore."""
+        self.task_storage = new_storage
+        if self.proactive_engine is not None:
+            self.proactive_engine.task_storage = new_storage
+        if self.subagent_supervisor is not None:
+            self.subagent_supervisor.storage = new_storage
 
     def list_backups(self) -> List[Dict[str, Any]]:
         """Lists .cbak encrypted backups in data_dir/backups sorted newest first."""
@@ -2826,7 +3031,7 @@ class CaelusCoreService:
         return await asyncio.to_thread(verify_backup, Path(backup_path), passphrase)
 
     async def backup_restore(self, backup_path: str, passphrase: str) -> Dict[str, Any]:
-        """Safely restores memory.db (+ optional tasks.db) with consolidator stop and live rebind."""
+        """Safely restores memory.db (+ optional tasks.db) with sync/worker pause and live rebind."""
         from caelus.memory.backup import restore_encrypted_backup
 
         if self.tombstone_ledger is None:
@@ -2843,6 +3048,21 @@ class CaelusCoreService:
 
         async with self._maintenance_lock:
             self._restoring = True
+            obs_sync = self.obsidian_sync
+            obs_was_watching = bool(
+                obs_sync is not None
+                and (getattr(obs_sync, "_observer", None) is not None or getattr(obs_sync, "_running", False))
+            )
+            obs_prev_mode = getattr(obs_sync, "sync_mode", None) if obs_sync is not None else None
+            obs_paused = False
+            proactive_was_running = bool(
+                self.proactive_engine is not None and getattr(self.proactive_engine, "is_running", False)
+            )
+            proactive_stopped = False
+            consolidator_stopped = False
+            restore_attempted = False
+            mem_rebind_ok = False
+            new_tasks: Optional[Any] = None
             try:
                 for _ in range(50):
                     if self._active_turns == 0 and not self._active_plan_tasks:
@@ -2851,39 +3071,101 @@ class CaelusCoreService:
                 if self._active_turns > 0 or self._active_plan_tasks:
                     raise RuntimeError("Cannot restore while turns or task plans are still active.")
 
+                if obs_sync is not None:
+                    obs_paused = True
+                    if hasattr(obs_sync, "sync_mode"):
+                        obs_sync.sync_mode = "paused"
+                    if hasattr(obs_sync, "stop"):
+                        stop_res = obs_sync.stop()
+                        if asyncio.iscoroutine(stop_res) or hasattr(stop_res, "__await__"):
+                            await stop_res
+                    sync_lock = getattr(obs_sync, "_sync_lock", None)
+                    if isinstance(sync_lock, asyncio.Lock):
+                        try:
+                            await asyncio.wait_for(sync_lock.acquire(), timeout=5.0)
+                        except asyncio.TimeoutError as exc:
+                            raise RuntimeError("Cannot restore while Obsidian sync is still running.") from exc
+                        else:
+                            sync_lock.release()
+
+                if proactive_was_running and hasattr(self.proactive_engine, "stop"):
+                    proactive_stopped = True
+                    await self.proactive_engine.stop()
+
                 if self.consolidator is not None and hasattr(self.consolidator, "stop"):
+                    consolidator_stopped = True
                     await self.consolidator.stop()
 
+                restore_attempted = True
                 if old_store is not None:
                     await asyncio.to_thread(old_store.close)
                 if self.task_storage is not None:
                     await asyncio.to_thread(self.task_storage.close)
                     self.task_storage = None
-                try:
-                    summary = await asyncio.to_thread(
-                        restore_encrypted_backup,
-                        Path(backup_path),
-                        passphrase,
-                        target_mem,
-                        self.tombstone_ledger,
-                        tasks_db,
-                    )
-                finally:
-                    new_store = SQLiteMemoryStore(
-                        restore_cfg,
-                        tombstone_ledger=self.tombstone_ledger,
-                    )
-                    self._rebind_memory_store(new_store)
-                    try:
-                        from caelus.tasks.storage import TaskStorage
-                        self.task_storage = TaskStorage(db_path=tasks_db)
-                    except Exception as exc:
-                        logger.warning("TaskStorage rebind failed after restore: %s", exc)
-                    if self.consolidator is not None and hasattr(self.consolidator, "start"):
-                        self.consolidator.start()
-                return summary
+
+                return await asyncio.to_thread(
+                    restore_encrypted_backup,
+                    Path(backup_path),
+                    passphrase,
+                    target_mem,
+                    self.tombstone_ledger,
+                    tasks_db,
+                )
             finally:
-                self._restoring = False
+                try:
+                    if restore_attempted:
+                        try:
+                            new_store = SQLiteMemoryStore(
+                                restore_cfg,
+                                tombstone_ledger=self.tombstone_ledger,
+                            )
+                            self._rebind_memory_store(new_store)
+                            mem_rebind_ok = True
+                        except Exception as exc:
+                            logger.critical("MemoryStore rebind failed after restore: %s", exc)
+                        try:
+                            from caelus.tasks.storage import TaskStorage
+                            new_tasks = TaskStorage(db_path=tasks_db)
+                            self._rebind_task_storage(new_tasks)
+                        except Exception as exc:
+                            logger.warning("TaskStorage rebind failed after restore: %s", exc)
+                            self._rebind_task_storage(None)
+                    else:
+                        mem_rebind_ok = True
+                        new_tasks = self.task_storage
+
+                    if obs_paused and obs_sync is not None and mem_rebind_ok:
+                        if obs_prev_mode is not None and hasattr(obs_sync, "sync_mode"):
+                            obs_sync.sync_mode = obs_prev_mode
+                        if obs_was_watching and hasattr(obs_sync, "start"):
+                            try:
+                                obs_sync.start()
+                            except Exception as exc:
+                                logger.warning("ObsidianSyncCoordinator restart failed after restore: %s", exc)
+
+                    if (
+                        proactive_stopped
+                        and new_tasks is not None
+                        and self.proactive_engine is not None
+                        and hasattr(self.proactive_engine, "start")
+                    ):
+                        try:
+                            self.proactive_engine.start()
+                        except Exception as exc:
+                            logger.warning("ProactiveEngine restart failed after restore: %s", exc)
+
+                    if (
+                        consolidator_stopped
+                        and mem_rebind_ok
+                        and self.consolidator is not None
+                        and hasattr(self.consolidator, "start")
+                    ):
+                        try:
+                            self.consolidator.start()
+                        except Exception as exc:
+                            logger.warning("Consolidator restart failed after restore: %s", exc)
+                finally:
+                    self._restoring = False
 
     def _ensure_task_storage(self) -> Any:
         """Returns active TaskStorage anchored to data_dir / tasks.db."""
@@ -3099,7 +3381,11 @@ class CaelusCoreService:
         if q:
             records = await self.memory_store.search_lexical(q, limit=lim)
         else:
-            records = await self.memory_store.async_list_recent_memories(category=category, limit=lim)
+            list_fn = self.memory_store.async_list_recent_memories
+            list_kwargs: Dict[str, Any] = {"category": category, "limit": lim}
+            if category is None and _callable_accepts_kwarg(list_fn, "exclude_categories"):
+                list_kwargs["exclude_categories"] = ["conversation_history"]
+            records = await list_fn(**list_kwargs)
         out: List[Dict[str, Any]] = []
         for r in records:
             out.append({
@@ -3163,7 +3449,7 @@ class CaelusCoreService:
             "kg_stats": kg_stats,
         }
 
-    def set_obsidian_sync_mode(self, sync_mode: str) -> Dict[str, Any]:
+    async def set_obsidian_sync_mode(self, sync_mode: str) -> Dict[str, Any]:
         """Switches Obsidian sync_mode between auto_watch, manual_only, and paused."""
         clean = (sync_mode or "").strip().lower()
         if clean not in ("auto_watch", "manual_only", "paused"):
@@ -3173,14 +3459,15 @@ class CaelusCoreService:
             obs_cfg.sync_mode = clean  # type: ignore[assignment]
             self._save_config()
         if self.obsidian_sync is not None:
+            self.obsidian_sync.sync_mode = clean
             if clean == "auto_watch":
                 try:
-                    self.obsidian_sync.start()
+                    self.obsidian_sync.start(loop=asyncio.get_running_loop())
                 except Exception as exc:
                     logger.debug("Obsidian watcher start warning: %s", exc)
             else:
                 try:
-                    self.obsidian_sync.stop()
+                    await self.obsidian_sync.stop()
                 except Exception as exc:
                     logger.debug("Obsidian watcher stop warning: %s", exc)
         return self.get_obsidian_status()
@@ -3219,16 +3506,16 @@ class CaelusCoreService:
         rid = (record_id or "").strip()
         if not rid:
             raise ValueError("Memory record ID cannot be empty.")
-        recs = await self.memory_store.get_records_by_ids([rid])
-        rec = recs[0] if recs else None
         tomb_ledger = getattr(self, "tombstone_ledger", None)
-        if rec is not None and tomb_ledger is not None:
-            await asyncio.to_thread(
-                tomb_ledger.record_deletion,
-                rid,
-                rec.content,
-                getattr(rec, "source_url", None) or "",
-            )
+        store_has_tombstone_ledger = getattr(self.memory_store, "tombstone_ledger", None) is not None
+        if tomb_ledger is not None and not store_has_tombstone_ledger:
+            recs = await self.memory_store.get_records_by_ids([rid])
+            rec = recs[0] if recs else None
+            if rec is not None:
+                meta = getattr(rec, "metadata", None)
+                vault_rel = str(meta.get("vault_rel_path", "")) if isinstance(meta, dict) else ""
+                source_uri = (getattr(rec, "source_url", None) or "") or vault_rel
+                await asyncio.to_thread(tomb_ledger.record_deletion, rid, rec.content, source_uri)
         deleted = await self.memory_store.delete(rid)
         return {"record_id": rid, "deleted": bool(deleted)}
 
@@ -3273,7 +3560,16 @@ class CaelusCoreService:
         return vp
 
     def get_voice_status(self) -> Dict[str, Any]:
-        """Returns speech subsystem availability (Kokoro ONNX, Whisper STT, PortAudio)."""
+        """Returns speech subsystem availability (Kokoro ONNX, Whisper STT, PortAudio), cached 15s."""
+        now = time.monotonic()
+        with self._get_v2_lock():
+            cached = getattr(self, "_voice_status_cache", None)
+            if cached is not None and (now - cached[0]) < 15.0:
+                res = dict(cached[1])
+                res["active_companion"] = self.active_companion_id
+                res["voice_id"] = self.get_active_voice_id()
+                res["ptt_active"] = bool(getattr(self, "_ptt_active", False))
+                return res
         try:
             from caelus.speech.tts import TextToSpeech
             tts = TextToSpeech(
@@ -3284,12 +3580,15 @@ class CaelusCoreService:
             diag = tts.get_diagnostics()
         except Exception as exc:
             diag = {"kokoro_available": False, "error": str(exc)}
-        return {
+        res = {
             "active_companion": self.active_companion_id,
             "voice_id": self.get_active_voice_id(),
             "ptt_active": bool(getattr(self, "_ptt_active", False)),
             "tts": diag,
         }
+        with self._get_v2_lock():
+            self._voice_status_cache = (now, dict(res))
+        return res
 
     async def voice_doctor(self, record_seconds: float = 3.0) -> Dict[str, Any]:
         """Runs end-to-end voice pipeline diagnostics (devices, mic, VAD, STT, TTS, voices)."""
@@ -3311,11 +3610,24 @@ class CaelusCoreService:
         from caelus.speech.stt import WHISPER_DEVICES, WHISPER_MODEL_SIZES, is_cuda_available, is_whisper_model_cached
         sp = self.cfg.speech
         model_size = getattr(sp, "stt_model_size", "base")
+        raw_cosy_port = getattr(sp, "cosyvoice_port", 50000)
+        try:
+            cosy_port = int(raw_cosy_port) if raw_cosy_port is not None and not isinstance(raw_cosy_port, bool) else 50000
+        except (TypeError, ValueError):
+            cosy_port = 50000
+        if not (1 <= cosy_port <= 65535):
+            cosy_port = 50000
         return {
             "input_device": getattr(sp, "input_device", None),
             "output_device": getattr(sp, "output_device", None),
             "tts_voice": getattr(sp, "tts_voice", "af_heart"),
             "tts_speed": float(getattr(sp, "tts_speed", 1.0)),
+            "tts_provider": _normalize_tts_provider(getattr(sp, "tts_provider", "builtin")),
+            "tts_providers": list(_VALID_TTS_PROVIDERS),
+            "piper_binary_path": str(getattr(sp, "piper_binary_path", "piper") or "piper"),
+            "piper_model_path": str(getattr(sp, "piper_model_path", "") or ""),
+            "cosyvoice_host": str(getattr(sp, "cosyvoice_host", "127.0.0.1") or "127.0.0.1"),
+            "cosyvoice_port": cosy_port,
             "stt_model_size": model_size,
             "stt_device": getattr(sp, "stt_device", "cpu"),
             "stt_model_cached": is_whisper_model_cached(model_size),
@@ -3332,6 +3644,39 @@ class CaelusCoreService:
         dev = str(updates.get("stt_device") or "").strip().lower()
         if dev and dev not in ("cpu", "cuda"):
             raise ValueError(f"Unsupported stt_device '{dev}' (expected cpu or cuda)")
+
+        tts_provider_val: Optional[str] = None
+        raw_provider = updates.get("tts_provider")
+        if raw_provider is not None and str(raw_provider).strip() != "":
+            tts_provider_val = str(raw_provider).strip().lower()
+            if tts_provider_val not in _VALID_TTS_PROVIDERS:
+                raise ValueError(
+                    f"Unsupported tts_provider '{tts_provider_val}' (expected one of {', '.join(_VALID_TTS_PROVIDERS)})"
+                )
+
+        cosy_host_val: Optional[str] = None
+        if "cosyvoice_host" in updates and updates["cosyvoice_host"] is not None:
+            raw_host = str(updates["cosyvoice_host"]).strip()
+            if raw_host:
+                norm_host = _normalize_loopback_host(raw_host)
+                if norm_host not in _LOOPBACK_TTS_HOSTS:
+                    raise ValueError(
+                        f"CosyVoice host '{raw_host}' must be loopback (127.0.0.1, localhost, or ::1)"
+                    )
+                cosy_host_val = norm_host
+
+        cosy_port_val: Optional[int] = None
+        if "cosyvoice_port" in updates and updates["cosyvoice_port"] is not None:
+            raw_port = updates["cosyvoice_port"]
+            if isinstance(raw_port, bool):
+                raise ValueError(f"Invalid cosyvoice_port '{raw_port}'")
+            try:
+                cosy_port_val = int(raw_port)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid cosyvoice_port '{raw_port}'") from exc
+            if not (1 <= cosy_port_val <= 65535):
+                raise ValueError(f"cosyvoice_port out of range: {cosy_port_val} (expected 1..65535)")
+
         if "input_device" in updates:
             val = updates["input_device"]
             sp.input_device = None if val in (None, "", -1) else int(val)
@@ -3342,6 +3687,16 @@ class CaelusCoreService:
             sp.tts_voice = str(updates["tts_voice"]).strip()
         if "tts_speed" in updates and updates["tts_speed"] is not None:
             sp.tts_speed = max(0.5, min(2.0, float(updates["tts_speed"])))
+        if tts_provider_val is not None:
+            sp.tts_provider = tts_provider_val
+        if "piper_binary_path" in updates:
+            sp.piper_binary_path = str(updates["piper_binary_path"] or "").strip() or "piper"
+        if "piper_model_path" in updates:
+            sp.piper_model_path = str(updates["piper_model_path"] or "").strip()
+        if cosy_host_val is not None:
+            sp.cosyvoice_host = cosy_host_val
+        if cosy_port_val is not None:
+            sp.cosyvoice_port = cosy_port_val
         if "stt_model_size" in updates and updates["stt_model_size"]:
             sp.stt_model_size = str(updates["stt_model_size"]).strip()
         if dev:
@@ -3353,6 +3708,11 @@ class CaelusCoreService:
                     merged[str(k).lower()] = str(v).strip()
             sp.companion_voices = merged
         self._save_config()
+        with self._get_v2_lock():
+            self._voice_status_cache = None
+            self._tts_registry = None
+            self._speak_test_tts = None
+            self._speak_test_tts_key = None
 
         vp = getattr(self, "_voice_pipeline", None)
         if vp is not None:
@@ -3383,19 +3743,69 @@ class CaelusCoreService:
         """Synthesizes and plays a short test phrase on the configured output device."""
         from caelus.speech.tts import TextToSpeech
         sp = self.cfg.speech
+        phrase = text or "Hello, this is a Caelus voice test."
         use_voice = (voice or sp.tts_voice or "af_heart").strip()
         use_speed = float(speed if speed is not None else sp.tts_speed)
         use_dev = output_device if output_device is not None else getattr(sp, "output_device", None)
-        tts = TextToSpeech(
-            voice=use_voice,
-            speed=use_speed,
-            sample_rate=getattr(sp, "tts_sample_rate", 24000),
-            model_path=getattr(sp, "tts_model_path", None),
-            voices_path=getattr(sp, "tts_voices_path", None),
-        )
+        active_provider = _normalize_tts_provider(getattr(sp, "tts_provider", "builtin"))
         t0 = time.perf_counter()
+        fallback_used = False
+        fallback_detail = ""
+
+        if active_provider != "builtin":
+            registry = self._ensure_tts_registry()
+            provider = registry.get_provider(active_provider)
+            synth_voice = "" if (active_provider == "piper" and not use_voice.isdigit()) else use_voice
+            if provider is not None and provider.is_available():
+                try:
+                    synth_res = await asyncio.to_thread(provider.synthesize, phrase, synth_voice, use_speed)
+                    pcm_bytes, sample_rate = _decode_wav_to_int16(synth_res.audio_bytes)
+                    if pcm_bytes:
+                        import numpy as np
+                        import sounddevice as sd
+                        arr = np.frombuffer(pcm_bytes, dtype=np.int16)
+                        await asyncio.to_thread(sd.play, arr, samplerate=sample_rate, device=use_dev, blocking=True)
+                    return {
+                        "ok": True,
+                        "voice": use_voice,
+                        "speed": use_speed,
+                        "output_device": use_dev,
+                        "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "provider_used": active_provider,
+                        "fallback_used": False,
+                        "detail": "",
+                    }
+                except Exception as exc:
+                    fallback_used = True
+                    fallback_detail = f"TTS provider '{active_provider}' failed ({exc}); fell back to built-in TTS."
+                    logger.warning(fallback_detail)
+            else:
+                fallback_used = True
+                fallback_detail = f"TTS provider '{active_provider}' is not available; fell back to built-in TTS."
+                logger.warning(fallback_detail)
+
+        model_path_cfg = getattr(sp, "tts_model_path", None)
+        voices_path_cfg = getattr(sp, "tts_voices_path", None)
+        sample_rate_cfg = getattr(sp, "tts_sample_rate", 24000)
+        cache_key = (model_path_cfg, voices_path_cfg, sample_rate_cfg)
+        with self._get_v2_lock():
+            cached_tts = getattr(self, "_speak_test_tts", None)
+            if cached_tts is not None and getattr(self, "_speak_test_tts_key", None) == cache_key:
+                tts = cached_tts
+                tts.voice = use_voice
+                tts.speed = use_speed
+            else:
+                tts = TextToSpeech(
+                    voice=use_voice,
+                    speed=use_speed,
+                    sample_rate=sample_rate_cfg,
+                    model_path=model_path_cfg,
+                    voices_path=voices_path_cfg,
+                )
+                self._speak_test_tts = tts
+                self._speak_test_tts_key = cache_key
         chunks: List[bytes] = []
-        async for ch in tts.synthesize_stream(text or "Hello, this is a Caelus voice test."):
+        async for ch in tts.synthesize_stream(phrase):
             if ch:
                 chunks.append(ch)
         audio_bytes = b"".join(chunks)
@@ -3410,6 +3820,9 @@ class CaelusCoreService:
             "speed": use_speed,
             "output_device": use_dev,
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "provider_used": "builtin",
+            "fallback_used": fallback_used,
+            "detail": fallback_detail,
         }
 
     async def _run_ptt_capture(self, session_id: str) -> None:
@@ -3437,7 +3850,7 @@ class CaelusCoreService:
                 vp.capture.start_recording()
                 t_wait0 = time.monotonic()
                 while self._ptt_active and (time.monotonic() - t_wait0) < 10.0:
-                    await asyncio.sleep(0.08)
+                    await asyncio.sleep(0.02)
                 pcm_bytes = vp.capture.stop_recording()
                 timings["capture_ms"] = round((time.perf_counter() - t_cap0) * 1000.0, 2)
                 stage = "transcribing"
@@ -3505,7 +3918,7 @@ class CaelusCoreService:
                         await vp.speak(spoken_ack)
                     return
 
-            splitter = SentenceSplitter(min_clause_words=4, sentences_only=True)
+            splitter = SentenceSplitter(min_clause_words=4, sentences_only=False)
             if hasattr(vp, "set_companion_voice"):
                 try:
                     vp.set_companion_voice(self.active_companion_id)
@@ -3517,13 +3930,26 @@ class CaelusCoreService:
                 self.active_companion_id,
                 self.get_active_voice_id(),
             )
+            sp_cfg = getattr(self.cfg, "speech", None)
+            active_provider = _normalize_tts_provider(getattr(sp_cfg, "tts_provider", "builtin"))
+            use_voice = (self.get_active_voice_id() or str(getattr(sp_cfg, "tts_voice", "") or "")).strip()
+            use_speed = float(getattr(sp_cfg, "tts_speed", 1.0))
+            synth_voice = "" if (active_provider == "piper" and not use_voice.isdigit()) else use_voice
             speaking_started = False
             t_llm0 = time.perf_counter()
             can_stream_tts = hasattr(vp, "tts") and hasattr(vp, "enqueue_audio")
+            enqueue_accepts_sr = can_stream_tts and _callable_accepts_kwarg(vp.enqueue_audio, "sample_rate")
+
+            async def _enqueue_pcm(pcm: bytes, sr: Optional[int] = None) -> None:
+                if sr is not None and enqueue_accepts_sr:
+                    await vp.enqueue_audio(pcm, sample_rate=sr)
+                else:
+                    await vp.enqueue_audio(pcm)
 
             async def _speak_sentence(sentence_text: str) -> None:
                 nonlocal speaking_started, stage
-                if not sentence_text.strip():
+                cleaned = sentence_text.strip()
+                if not cleaned:
                     return
                 if not speaking_started:
                     speaking_started = True
@@ -3531,42 +3957,98 @@ class CaelusCoreService:
                     timings["llm_first_sentence_ms"] = round((time.perf_counter() - t_llm0) * 1000.0, 2)
                     self._emit_event("voice_state", {"state": "speaking", "session_id": session_id})
                 t_tts0 = time.perf_counter()
+                if active_provider != "builtin" and can_stream_tts:
+                    from caelus.speech.tts import sanitize_for_speech
+                    spoken_text = sanitize_for_speech(cleaned)
+                    if not spoken_text:
+                        return
+                    try:
+                        provider = self._ensure_tts_registry().get_provider(active_provider)
+                        if provider is not None and provider.is_available():
+                            synth_res = await asyncio.to_thread(provider.synthesize, spoken_text, synth_voice, use_speed)
+                            pcm_bytes, sample_rate = _decode_wav_to_int16(synth_res.audio_bytes)
+                            if pcm_bytes:
+                                if "tts_first_chunk_ms" not in timings:
+                                    timings["tts_first_chunk_ms"] = round((time.perf_counter() - t_tts0) * 1000.0, 2)
+                                await _enqueue_pcm(pcm_bytes, sample_rate)
+                            return
+                        logger.warning(
+                            "TTS provider '%s' unavailable in PTT; falling back to built-in TTS.",
+                            active_provider,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "TTS provider '%s' failed in PTT (%s); falling back to built-in TTS.",
+                            active_provider,
+                            exc,
+                        )
                 if can_stream_tts:
-                    async for audio_chunk in vp.tts.synthesize_stream(sentence_text):
+                    async for audio_chunk in vp.tts.synthesize_stream(cleaned):
                         if audio_chunk:
                             if "tts_first_chunk_ms" not in timings:
                                 timings["tts_first_chunk_ms"] = round((time.perf_counter() - t_tts0) * 1000.0, 2)
-                            await vp.enqueue_audio(audio_chunk)
+                            await _enqueue_pcm(audio_chunk)
                 elif hasattr(vp, "speak"):
                     from caelus.speech.tts import sanitize_for_speech
-                    spoken = sanitize_for_speech(sentence_text)
+                    spoken = sanitize_for_speech(cleaned)
                     if spoken:
                         await vp.speak(spoken)
 
-            reply_parts: List[str] = []
-            final_text_fallback = ""
-            async for evt in self.dispatch_turn(session_id=effective_session_id, prompt=clean):
-                chunk = getattr(evt, "text", None) or ""
-                if chunk:
-                    reply_parts.append(str(chunk))
-                    for sent in splitter.feed(str(chunk)):
-                        await _speak_sentence(sent)
-                elif getattr(evt, "final_text", None) and not reply_parts:
-                    final_text_fallback = str(evt.final_text)
-                    for sent in splitter.feed(final_text_fallback):
-                        await _speak_sentence(sent)
+            tts_queue: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=32)
 
-            full_reply = ("".join(reply_parts) or final_text_fallback).strip()
-            if full_reply:
-                self._emit_event(
-                    "voice_reply",
-                    {"session_id": session_id, "transcript": clean, "reply": full_reply, "done": True},
-                )
+            async def _tts_worker() -> None:
+                while True:
+                    queued = await tts_queue.get()
+                    try:
+                        if queued is None:
+                            return
+                        await _speak_sentence(queued)
+                    finally:
+                        tts_queue.task_done()
 
-            for sent in splitter.flush():
-                await _speak_sentence(sent)
-            if can_stream_tts and hasattr(vp, "wait_for_playback"):
-                await vp.wait_for_playback()
+            dispatch_kwargs: Dict[str, Any] = {"session_id": effective_session_id, "prompt": clean}
+            if _callable_accepts_kwarg(self.dispatch_turn, "chat_mode"):
+                dispatch_kwargs["chat_mode"] = "chat"
+
+            tts_task: asyncio.Task[None] = asyncio.create_task(_tts_worker())
+            try:
+                reply_parts: List[str] = []
+                final_text_fallback = ""
+                async for evt in self.dispatch_turn(**dispatch_kwargs):
+                    chunk = getattr(evt, "text", None) or ""
+                    if chunk:
+                        reply_parts.append(str(chunk))
+                        for sent in splitter.feed(str(chunk)):
+                            if sent.strip() and not tts_task.done():
+                                await tts_queue.put(sent)
+                    elif getattr(evt, "final_text", None) and not reply_parts:
+                        final_text_fallback = str(evt.final_text)
+                        for sent in splitter.feed(final_text_fallback):
+                            if sent.strip() and not tts_task.done():
+                                await tts_queue.put(sent)
+
+                full_reply = ("".join(reply_parts) or final_text_fallback).strip()
+                if full_reply:
+                    self._emit_event(
+                        "voice_reply",
+                        {"session_id": session_id, "transcript": clean, "reply": full_reply, "done": True},
+                    )
+
+                for sent in splitter.flush():
+                    if sent.strip() and not tts_task.done():
+                        await tts_queue.put(sent)
+                if not tts_task.done():
+                    await tts_queue.put(None)
+                await tts_task
+                if can_stream_tts and hasattr(vp, "wait_for_playback"):
+                    await vp.wait_for_playback()
+            finally:
+                if not tts_task.done():
+                    tts_task.cancel()
+                    try:
+                        await tts_task
+                    except asyncio.CancelledError:
+                        pass
             timings["total_ms"] = round((time.perf_counter() - t_turn0) * 1000.0, 2)
             self._last_voice_timings = dict(timings)
             logger.info("Voice PTT turn completed: %s", timings)
@@ -3690,11 +4172,48 @@ class CaelusCoreService:
 
         return await asyncio.to_thread(_capture)
 
+    def _on_ptt_task_done(self, task: asyncio.Task[Any]) -> None:
+        """Logs unexpected failures and clears stale `_ptt_task` state after background completion."""
+        if getattr(self, "_ptt_task", None) is task:
+            self._ptt_task = None
+            self._ptt_session_id = None
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("Background PTT task failed: %s", exc, exc_info=exc)
+
+    async def _cancel_ptt_task(self, reason: str, timeout: float = _VOICE_STOP_CANCEL_TIMEOUT_SEC) -> None:
+        """Cancels any active voice turn token and awaits `_ptt_task` teardown within `timeout`."""
+        sid = getattr(self, "_ptt_session_id", None)
+        if sid:
+            self.cancel_active_turn(sid, reason=reason)
+        task = getattr(self, "_ptt_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, timeout=timeout)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception as exc:
+                logger.debug("PTT task cancel await error: %s", exc)
+        if getattr(self, "_ptt_task", None) is task:
+            self._ptt_task = None
+            self._ptt_session_id = None
+
     async def voice_ptt_start(self, session_id: str = "voice-ptt") -> Dict[str, Any]:
-        """Begins a Push-to-Talk voice capture / turn."""
+        """Begins a Push-to-Talk voice capture / turn, cancelling any prior in-flight PTT turn."""
         if getattr(self, "_ptt_active", False):
             return {"status": "already_active"}
+        prev_task = getattr(self, "_ptt_task", None)
+        if prev_task is not None and not prev_task.done():
+            await self._cancel_ptt_task(reason="Interrupted by new voice PTT turn")
+            if getattr(self, "_ptt_active", False):
+                return {"status": "already_active"}
         self._ptt_active = True
+        self._ptt_session_id = (
+            f"voice-ptt:{self.active_companion_id}" if session_id == "voice-ptt" else session_id
+        )
         vp = self._ensure_voice_pipeline()
         vp._interrupted = False
         try:
@@ -3702,11 +4221,13 @@ class CaelusCoreService:
         except Exception:
             pass
         self._emit_event("voice_state", {"state": "listening", "session_id": session_id})
-        self._ptt_task = asyncio.create_task(self._run_ptt_capture(session_id))
+        task = asyncio.create_task(self._run_ptt_capture(session_id))
+        self._ptt_task = task
+        task.add_done_callback(self._on_ptt_task_done)
         return {"status": "listening", "session_id": session_id}
 
     async def voice_ptt_stop(self) -> Dict[str, Any]:
-        """Ends active Push-to-Talk capture / stops active voice playback."""
+        """Ends active Push-to-Talk capture without cancelling an in-flight voice turn."""
         self._ptt_active = False
         vp = getattr(self, "_voice_pipeline", None)
         task = getattr(self, "_ptt_task", None)
@@ -3717,25 +4238,20 @@ class CaelusCoreService:
                     capture.stop_and_flush()
                 except Exception as exc:
                     logger.debug("voice_ptt_stop capture flush error: %s", exc)
-        timed_out = False
         if task is not None and not task.done():
+            done, _ = await asyncio.wait({task}, timeout=_PTT_STOP_GRACE_SEC)
+            if not done:
+                return {"status": "processing"}
             try:
-                await asyncio.wait_for(task, timeout=15.0)
-            except asyncio.TimeoutError:
-                timed_out = True
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except Exception as exc:
-                    logger.debug("voice_ptt_stop task cancel await error: %s", exc)
+                task.result()
             except asyncio.CancelledError:
                 pass
             except Exception as exc:
                 logger.debug("voice_ptt_stop task await error: %s", exc)
-        self._ptt_task = None
-        if vp is not None and (task is None or timed_out):
+        if getattr(self, "_ptt_task", None) is task:
+            self._ptt_task = None
+            self._ptt_session_id = None
+        if vp is not None and task is None:
             try:
                 res = vp.interrupt()
                 if asyncio.iscoroutine(res):
@@ -3751,6 +4267,36 @@ class CaelusCoreService:
         clean = (text or "").strip()
         if not clean:
             return {"spoken": False}
+        sp = getattr(self.cfg, "speech", None)
+        active_provider = _normalize_tts_provider(getattr(sp, "tts_provider", "builtin"))
+        if active_provider != "builtin":
+            registry = self._ensure_tts_registry()
+            provider = registry.get_provider(active_provider)
+            use_voice = str(getattr(sp, "tts_voice", "") or "").strip()
+            use_speed = float(getattr(sp, "tts_speed", 1.0))
+            use_dev = getattr(sp, "output_device", None)
+            synth_voice = "" if (active_provider == "piper" and not use_voice.isdigit()) else use_voice
+            if provider is not None and provider.is_available():
+                try:
+                    synth_res = await asyncio.to_thread(provider.synthesize, clean, synth_voice, use_speed)
+                    pcm_bytes, sample_rate = _decode_wav_to_int16(synth_res.audio_bytes)
+                    if pcm_bytes:
+                        import numpy as np
+                        import sounddevice as sd
+                        arr = np.frombuffer(pcm_bytes, dtype=np.int16)
+                        await asyncio.to_thread(sd.play, arr, samplerate=sample_rate, device=use_dev, blocking=True)
+                    return {"spoken": True, "provider_used": active_provider, "fallback_used": False}
+                except Exception as exc:
+                    logger.warning(
+                        "TTS provider '%s' failed in voice_speak (%s); falling back to built-in TTS.",
+                        active_provider,
+                        exc,
+                    )
+            else:
+                logger.warning(
+                    "TTS provider '%s' unavailable in voice_speak; falling back to built-in TTS.",
+                    active_provider,
+                )
         vp = self._ensure_voice_pipeline()
         async for chunk in vp.tts.synthesize_stream(clean):
             if chunk:
@@ -3769,8 +4315,32 @@ class CaelusCoreService:
         return {"transcript": transcript or "", "session_id": session_id}
 
     async def voice_stop(self) -> Dict[str, Any]:
-        """Interrupts any active voice synthesis or playback immediately."""
-        return await self.voice_ptt_stop()
+        """Interrupts any active voice capture, LLM turn, synthesis, or playback immediately."""
+        self._ptt_active = False
+        vp = getattr(self, "_voice_pipeline", None)
+        if vp is not None:
+            capture = getattr(vp, "capture", None)
+            if capture is not None and hasattr(capture, "stop_and_flush"):
+                try:
+                    capture.stop_and_flush()
+                except Exception as exc:
+                    logger.debug("voice_stop capture flush error: %s", exc)
+            try:
+                res = vp.interrupt()
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:
+                logger.debug("voice_stop interrupt error: %s", exc)
+            if hasattr(vp, "stop_playback"):
+                try:
+                    await vp.stop_playback()
+                except Exception as exc:
+                    logger.debug("voice_stop playback halt error: %s", exc)
+        if not getattr(self, "_ptt_session_id", None):
+            self.cancel_active_turn(f"voice-ptt:{self.active_companion_id}", reason="Voice stopped by user")
+        await self._cancel_ptt_task(reason="Voice stopped by user")
+        self._emit_event("voice_state", {"state": "idle"})
+        return {"status": "idle"}
 
     def export_diagnostics(self, output_path: Optional[str] = None) -> Dict[str, Any]:
         """Creates a secret-scrubbed diagnostics zip bundle (logs, health, security, manifest)."""
@@ -4030,3 +4600,244 @@ class CaelusCoreService:
             self._ensure_telegram_approval_handler()
 
         return self.get_telegram_settings()
+
+    def _ensure_ambient_store(self) -> Any:
+        """Lazily opens AmbientTimelineStore at data_dir/ambient_timeline.db (thread-safe)."""
+        with self._get_v2_lock():
+            if self._ambient_store is None:
+                from caelus.memory.ambient_timeline import AmbientPrivacyFilter, AmbientTimelineStore
+
+                dc = getattr(self.cfg, "desktop_control", None)
+                excluded = getattr(dc, "excluded_apps", None) if dc is not None else None
+                pf = AmbientPrivacyFilter(excluded_apps=excluded)
+                self._ambient_store = AmbientTimelineStore(
+                    db_path=Path(self.cfg.data_dir) / "ambient_timeline.db",
+                    privacy_filter=pf,
+                )
+            return self._ambient_store
+
+    def query_ambient(
+        self,
+        query: str = "",
+        limit: int = 10,
+        app_filter: Optional[str] = None,
+        since_hours: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Queries the lazy-initialized privacy-filtered ambient timeline."""
+        from dataclasses import asdict
+
+        capped_limit = max(1, min(int(limit), 100))
+        with self._get_v2_lock():
+            store = self._ambient_store
+        if store is None:
+            store = self._ensure_ambient_store()
+        with self._get_v2_lock():
+            events = store.search(
+                query=query,
+                limit=capped_limit,
+                app_filter=app_filter,
+                since_hours=since_hours,
+            )
+        return {"events": [asdict(ev) for ev in events], "count": len(events)}
+
+    def discover_workflows(
+        self,
+        min_occurrences: int = 3,
+        since_hours: float = 168.0,
+    ) -> Dict[str, Any]:
+        """Mines recurring multi-step workflows from recent ambient timeline events."""
+        from dataclasses import asdict
+
+        store = self._ensure_ambient_store()
+        with self._get_v2_lock():
+            if self._workflow_miner is None:
+                from caelus.memory.workflow_miner import WorkflowMiner
+
+                self._workflow_miner = WorkflowMiner()
+            miner = self._workflow_miner
+            events = store.recent(limit=500, since_hours=since_hours)
+        suggestions = miner.discover(
+            events,
+            min_occurrences=max(1, int(min_occurrences)),
+        )
+        return {"suggestions": [asdict(s) for s in suggestions], "count": len(suggestions)}
+
+    def _ensure_tts_registry(self) -> Any:
+        """Lazily builds and caches TTSProviderRegistry using dedicated SpeechConfig fields."""
+        with self._get_v2_lock():
+            if getattr(self, "_tts_registry", None) is None:
+                from caelus.speech.tts_providers import (
+                    BuiltinTTSProvider,
+                    CosyVoiceTTSProvider,
+                    PiperTTSProvider,
+                    TTSProviderRegistry,
+                )
+
+                sp = getattr(self.cfg, "speech", None)
+                piper_bin = str(getattr(sp, "piper_binary_path", "piper") or "piper")
+                piper_model = str(getattr(sp, "piper_model_path", "") or "")
+                raw_host = str(getattr(sp, "cosyvoice_host", "127.0.0.1") or "127.0.0.1")
+                raw_port = getattr(sp, "cosyvoice_port", 50000)
+                try:
+                    cosy_port = int(raw_port) if raw_port is not None and not isinstance(raw_port, bool) else 50000
+                    cosy_provider = CosyVoiceTTSProvider(host=raw_host, port=cosy_port)
+                except Exception as exc:
+                    logger.warning(
+                        "Invalid CosyVoice config (%r:%r): %s; using loopback defaults.",
+                        raw_host,
+                        raw_port,
+                        exc,
+                    )
+                    cosy_provider = CosyVoiceTTSProvider()
+                self._tts_registry = TTSProviderRegistry(
+                    providers=[
+                        BuiltinTTSProvider(),
+                        PiperTTSProvider(binary_path=piper_bin, model_path=piper_model),
+                        cosy_provider,
+                    ]
+                )
+            return self._tts_registry
+
+    def list_tts_providers(self) -> Dict[str, Any]:
+        """Lists availability of pluggable TTS backends via lazy TTSProviderRegistry."""
+        registry = self._ensure_tts_registry()
+        sp = getattr(self.cfg, "speech", None)
+        active_provider = _normalize_tts_provider(getattr(sp, "tts_provider", "builtin"))
+        return {
+            "providers": registry.list_providers(),
+            "active_provider": active_provider,
+        }
+
+    def _models_dir(self) -> Path:
+        data_dir = getattr(getattr(self, "cfg", None), "data_dir", None)
+        return (Path(data_dir) / "models") if data_dir else (Path.home() / ".caelus" / "models")
+
+    def list_voice_packs(self) -> Dict[str, Any]:
+        """Lists opt-in voice packs and their live installation status."""
+        from caelus.speech import voice_packs
+
+        cosy_avail = False
+        try:
+            registry = self._ensure_tts_registry()
+            cosy = registry.get_provider("cosyvoice")
+            if cosy is not None and hasattr(cosy, "is_available"):
+                cosy_avail = bool(cosy.is_available())
+        except Exception as exc:
+            logger.debug("Could not probe CosyVoice availability: %s", exc)
+        sp = getattr(self.cfg, "speech", None)
+        active_provider = _normalize_tts_provider(getattr(sp, "tts_provider", "builtin"))
+        models_dir = self._models_dir()
+        packs = voice_packs.list_voice_packs(
+            models_dir,
+            cfg_speech=sp,
+            cosyvoice_available=cosy_avail,
+        )
+        return {
+            "packs": packs,
+            "active_provider": active_provider,
+            "models_dir": str(models_dir),
+        }
+
+    async def install_voice_pack(
+        self,
+        pack_id: str,
+        activate: bool = True,
+        progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+        *,
+        transport: Any = None,
+    ) -> Dict[str, Any]:
+        """Downloads and installs an opt-in voice pack, persisting paths into SpeechConfig."""
+        from caelus.speech import voice_packs
+
+        with self._get_v2_lock():
+            if getattr(self, "_voice_pack_installing", False):
+                raise RuntimeError("A voice pack installation is already in progress.")
+            self._voice_pack_installing = True
+
+        try:
+            install_res = await voice_packs.install_voice_pack(
+                pack_id,
+                self._models_dir(),
+                progress_cb=progress_cb,
+                transport=transport,
+            )
+            sp = getattr(self.cfg, "speech", None)
+            paths = install_res.get("paths") or {}
+            clean_id = install_res["pack_id"]
+            if sp is not None:
+                if clean_id == "kokoro_neural":
+                    if paths.get("tts_model_path"):
+                        sp.tts_model_path = paths["tts_model_path"]
+                    if paths.get("tts_voices_path"):
+                        sp.tts_voices_path = paths["tts_voices_path"]
+                    if activate:
+                        sp.tts_provider = "builtin"
+                elif clean_id == "piper_en_us":
+                    if paths.get("piper_binary_path"):
+                        sp.piper_binary_path = paths["piper_binary_path"]
+                    if paths.get("piper_model_path"):
+                        sp.piper_model_path = paths["piper_model_path"]
+                    if activate:
+                        sp.tts_provider = "piper"
+            self._save_config()
+            with self._get_v2_lock():
+                self._voice_status_cache = None
+                self._tts_registry = None
+                self._speak_test_tts = None
+                self._speak_test_tts_key = None
+            return {
+                "pack_id": clean_id,
+                "status": "installed",
+                "provider": install_res["provider"],
+                "paths": paths,
+                "voice_settings": self.get_voice_settings(),
+                "packs": self.list_voice_packs()["packs"],
+                "providers": self.list_tts_providers()["providers"],
+            }
+        finally:
+            with self._get_v2_lock():
+                self._voice_pack_installing = False
+
+    def evaluate_os_event(
+        self,
+        kind: str,
+        source_app: str,
+        window_title: str = "",
+        summary: str = "",
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Evaluates a privacy-gated OS event against lazy EventTriggerEngine rules."""
+        from dataclasses import asdict
+        from caelus.automation.event_triggers import EventTriggerEngine, OSEvent
+
+        with self._get_v2_lock():
+            if self._event_trigger_engine is None:
+                from caelus.memory.ambient_timeline import AmbientPrivacyFilter
+
+                dc = getattr(self.cfg, "desktop_control", None)
+                excluded = getattr(dc, "excluded_apps", None) if dc is not None else None
+                pf = AmbientPrivacyFilter(excluded_apps=excluded)
+
+                def _on_trigger(action: Any) -> None:
+                    logger.info(
+                        "OS trigger fired: rule=%s companion=%s role=%s",
+                        getattr(action, "rule_id", ""),
+                        getattr(action, "companion_id", ""),
+                        getattr(action, "role_id", ""),
+                    )
+                    self._emit_event("os_trigger", asdict(action))
+
+                self._event_trigger_engine = EventTriggerEngine(
+                    privacy_filter=pf,
+                    on_trigger=_on_trigger,
+                )
+            engine = self._event_trigger_engine
+        event = OSEvent(
+            kind=str(kind or ""),
+            source_app=str(source_app or ""),
+            window_title=str(window_title or ""),
+            summary=str(summary or ""),
+            payload=dict(payload) if isinstance(payload, dict) else {},
+        )
+        actions = engine.evaluate(event)
+        return {"actions": [asdict(a) for a in actions], "count": len(actions)}

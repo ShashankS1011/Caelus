@@ -154,6 +154,65 @@ def parse_markdown_note(raw_text: str, fallback_title: str) -> ParsedNote:
     )
 
 
+_WIKILINK_DISPLAY_RE = re.compile(r"!?\[\[([^\]|#\n]+?)(?:#[^\]|\n]+)?(?:\|([^\]\n]+))?\]\]")
+_MD_LINK_RE = re.compile(r"!?\[([^\]\n]*)\]\([^)\n]*\)")
+_HEADING_LINE_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
+_HR_LINE_RE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$")
+_BLOCKQUOTE_RE = re.compile(r"^\s*>\s?")
+_LIST_MARKER_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?")
+_EMPHASIS_RES = (
+    re.compile(r"\*\*([^*\n]+)\*\*"),
+    re.compile(r"__([^_\n]+)__"),
+    re.compile(r"~~([^~\n]+)~~"),
+    re.compile(r"\*([^\s*][^*\n]*?)\*"),
+    re.compile(r"(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])"),
+)
+
+
+def clean_markdown_excerpt(body: str, title: str = "") -> str:
+    """Return a readable plain-text excerpt of a note body for memory previews.
+
+    Drops any leading YAML frontmatter, a first heading that merely repeats
+    ``title``, heading/list/blockquote markers, emphasis and code fences, and
+    renders ``[[wikilinks]]`` / ``[links](url)`` as their display text, so
+    Saved Memories cards never show raw ``#``, ``**`` or ``[[...]]`` syntax.
+    Code block contents are kept verbatim.
+    """
+    _, text = _parse_frontmatter(body or "")
+    out: List[str] = []
+    in_fence = False
+    seen_content = False
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.rstrip()
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            out.append(line)
+            seen_content = seen_content or bool(line.strip())
+            continue
+        if _HR_LINE_RE.match(line):
+            continue
+        heading = _HEADING_LINE_RE.match(line)
+        if heading:
+            heading_text = heading.group(1).strip()
+            if not seen_content and title and heading_text.lower() == title.strip().lower():
+                continue
+            line = heading_text
+        else:
+            line = _BLOCKQUOTE_RE.sub("", line)
+            line = _LIST_MARKER_RE.sub(r"\1", line)
+        line = _WIKILINK_DISPLAY_RE.sub(lambda m: (m.group(2) or m.group(1)).strip(), line)
+        line = _MD_LINK_RE.sub(lambda m: m.group(1).strip(), line)
+        for pattern in _EMPHASIS_RES:
+            line = pattern.sub(r"\1", line)
+        line = _INLINE_CODE_RE.sub(lambda m: m.group(0)[1:-1], line)
+        out.append(line)
+        seen_content = seen_content or bool(line.strip())
+    excerpt = "\n".join(out).strip()
+    return re.sub(r"\n{3,}", "\n\n", excerpt)
+
+
 class ObsidianVault:
     """Security-contained connector for reading, indexing, and writing an Obsidian Markdown vault."""
 
@@ -185,7 +244,7 @@ class ObsidianVault:
             return True
         return False
 
-    def list_markdown_files(self) -> List[Path]:
+    def list_markdown_files(self, failed_rels: Optional[Set[str]] = None) -> List[Path]:
         """List all safe, non-excluded Markdown files inside the vault."""
         if not self.is_available():
             return []
@@ -213,59 +272,227 @@ class ObsidianVault:
                 if not fname.lower().endswith(".md"):
                     continue
                 fpath = root_path / fname
-                if _is_reparse_or_link(fpath):
-                    continue
                 try:
                     rel = fpath.relative_to(self.vault_path)
                     if self._is_excluded_rel(rel):
                         continue
-                    validated = self.path_guard.authorize_path(str(fpath), mode="read")
-                    if validated.stat().st_size > max_bytes:
+                    if _is_reparse_or_link(fpath):
                         continue
-                    results.append(validated)
+                    validated = self.path_guard.authorize_path(str(fpath), mode="read")
+                except OSError as exc:
+                    if failed_rels is not None:
+                        try:
+                            rel_str = fpath.relative_to(self.vault_path).as_posix()
+                            failed_rels.add(rel_str)
+                        except ValueError:
+                            pass
+                    logger.debug("Failed inspecting Obsidian note %s: %s", fname, exc)
+                    continue
                 except Exception:
                     continue
+                try:
+                    if validated.stat().st_size > max_bytes:
+                        continue
+                except OSError as exc:
+                    if failed_rels is not None:
+                        failed_rels.add(rel.as_posix())
+                    logger.debug("Failed stat for Obsidian note %s: %s", rel.as_posix(), exc)
+                    continue
+                results.append(validated)
         return sorted(results)
 
-    def _read_vault_snapshot(self) -> List[Tuple[Path, str, float, str]]:
-        """Read all eligible vault files off the event loop."""
-        files = self.list_markdown_files()
-        snapshot: List[Tuple[Path, str, float, str]] = []
-        for fpath in files:
-            rel_posix = fpath.relative_to(self.vault_path).as_posix()
-            try:
-                raw_text = fpath.read_text(encoding="utf-8", errors="replace")
-                mtime = fpath.stat().st_mtime
-                snapshot.append((fpath, rel_posix, mtime, raw_text))
-            except OSError as exc:
-                logger.debug("Failed reading Obsidian note %s: %s", rel_posix, exc)
-        return snapshot
+    def _validate_markdown_file(self, fpath: Path, max_bytes: int) -> Optional[Path]:
+        if not fpath.name.lower().endswith(".md") or _is_reparse_or_link(fpath):
+            return None
+        try:
+            rel = fpath.relative_to(self.vault_path)
+            if self._is_excluded_rel(rel):
+                return None
+            validated = self.path_guard.authorize_path(str(fpath), mode="read")
+            if validated.stat().st_size > max_bytes:
+                return None
+            return validated
+        except Exception:
+            return None
 
-    async def sync_vault_to_store(self, store: Any) -> Dict[str, int]:
+    def _resolve_node_id(
+        self,
+        rel_posix: str,
+        stem_id: str,
+        is_full_scan: bool,
+        stem_counts: Dict[str, int],
+        cached_rels_by_stem: Dict[str, Set[str]],
+        store: Any,
+    ) -> Tuple[str, bool, Optional[Dict[str, Any]]]:
+        """Resolve KG node_id off the event loop, returning (node_id, queried_stem, stem_row)."""
+        if is_full_scan:
+            node_id = stem_id if stem_counts.get(stem_id, 0) <= 1 else canonical_node_id(rel_posix[:-3])
+            return node_id, False, None
+        cached_rels = cached_rels_by_stem.get(stem_id)
+        if cached_rels and any(r != rel_posix for r in cached_rels):
+            return canonical_node_id(rel_posix[:-3]), False, None
+        if store is None or not hasattr(store, "get_kg_node_sync"):
+            return stem_id, False, None
+        existing_stem = store.get_kg_node_sync(stem_id)
+        if existing_stem and existing_stem.get("vault_rel_path") and existing_stem.get("vault_rel_path") != rel_posix:
+            return canonical_node_id(rel_posix[:-3]), True, None
+        return stem_id, True, existing_stem
+
+    def _preserve_failed_rel(
+        self,
+        rel_posix: str,
+        stem_counts: Dict[str, int],
+        store: Any,
+        node_ids: Set[str],
+        mem_ids: Set[str],
+    ) -> None:
+        rel_hash = hashlib.sha256(rel_posix.encode("utf-8", errors="replace")).hexdigest()[:16]
+        mem_ids.add(f"obs-{rel_hash}")
+        stem_id = canonical_node_id(Path(rel_posix).stem)
+        if not stem_id:
+            return
+        node_id = stem_id if stem_counts.get(stem_id, 0) <= 1 else canonical_node_id(rel_posix[:-3])
+        node_ids.add(node_id)
+        if node_id != stem_id and store is not None and hasattr(store, "get_kg_node_sync"):
+            existing_stem = store.get_kg_node_sync(stem_id)
+            if existing_stem and existing_stem.get("vault_rel_path") == rel_posix:
+                node_ids.add(stem_id)
+
+    def _read_vault_snapshot(
+        self,
+        stat_cache: Optional[Dict[str, Tuple[int, int, str]]] = None,
+        only_paths: Optional[Set[Path]] = None,
+        store: Any = None,
+    ) -> Tuple[
+        List[Tuple[Path, str, float, Tuple[int, int], Optional[str], Optional[str], str, Optional[Dict[str, Any]]]],
+        Set[str],
+        Set[str],
+        Set[str],
+    ]:
+        """Stat/read eligible vault files and look up KG rows off the asyncio event loop."""
+        is_full_scan = not only_paths
+        failed_rels: Set[str] = set()
+        if only_paths:
+            max_bytes = max(1024, int(self.config.max_note_bytes))
+            seen: Set[Path] = set()
+            files: List[Path] = []
+            for raw_path in only_paths:
+                validated = self._validate_markdown_file(Path(raw_path), max_bytes)
+                if validated is not None and validated not in seen:
+                    seen.add(validated)
+                    files.append(validated)
+            files.sort()
+        else:
+            files = self.list_markdown_files(failed_rels=failed_rels)
+
+        file_entries: List[Tuple[Path, str]] = [
+            (fpath, fpath.relative_to(self.vault_path).as_posix()) for fpath in files
+        ]
+        raw_snapshot: List[Tuple[Path, str, float, Tuple[int, int], Optional[str], Optional[str]]] = []
+        for fpath, rel_posix in file_entries:
+            try:
+                st = fpath.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+                cached = stat_cache.get(rel_posix) if stat_cache is not None else None
+                if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+                    raw_snapshot.append((fpath, rel_posix, st.st_mtime, sig, None, cached[2]))
+                    continue
+                raw_text = fpath.read_text(encoding="utf-8", errors="replace")
+                raw_snapshot.append((fpath, rel_posix, st.st_mtime, sig, raw_text, None))
+            except OSError as exc:
+                failed_rels.add(rel_posix)
+                logger.debug("Failed reading Obsidian note %s: %s", rel_posix, exc)
+
+        stem_counts: Dict[str, int] = {}
+        cached_rels_by_stem: Dict[str, Set[str]] = {}
+        if is_full_scan:
+            for rel_posix in {r for _, r in file_entries} | failed_rels:
+                st_id = canonical_node_id(Path(rel_posix).stem)
+                if st_id:
+                    stem_counts[st_id] = stem_counts.get(st_id, 0) + 1
+        else:
+            rel_iter: List[str] = [r for _, r in file_entries]
+            if stat_cache is not None:
+                rel_iter.extend(stat_cache.keys())
+            for rel_key in rel_iter:
+                st_id = canonical_node_id(Path(rel_key).stem)
+                if st_id:
+                    cached_rels_by_stem.setdefault(st_id, set()).add(rel_key)
+
+        has_sync_lookup = store is not None and hasattr(store, "get_kg_node_sync")
+        snapshot: List[
+            Tuple[Path, str, float, Tuple[int, int], Optional[str], Optional[str], str, Optional[Dict[str, Any]]]
+        ] = []
+        for fpath, rel_posix, mtime, sig, raw_text, cached_digest in raw_snapshot:
+            stem_id = canonical_node_id(fpath.stem)
+            if not stem_id:
+                continue
+            node_id, queried_stem, stem_row = self._resolve_node_id(
+                rel_posix, stem_id, is_full_scan, stem_counts, cached_rels_by_stem, store
+            )
+            if node_id == stem_id and queried_stem:
+                existing = stem_row
+            elif has_sync_lookup:
+                existing = store.get_kg_node_sync(node_id)
+            else:
+                existing = None
+            snapshot.append((fpath, rel_posix, mtime, sig, raw_text, cached_digest, node_id, existing))
+
+        failed_node_ids: Set[str] = set()
+        failed_mem_ids: Set[str] = set()
+        if is_full_scan:
+            for rel_posix in failed_rels:
+                self._preserve_failed_rel(rel_posix, stem_counts, store, failed_node_ids, failed_mem_ids)
+        return snapshot, failed_rels, failed_node_ids, failed_mem_ids
+
+    async def sync_vault_to_store(
+        self,
+        store: Any,
+        stat_cache: Optional[Dict[str, Tuple[int, int, str]]] = None,
+        only_paths: Optional[Set[Path]] = None,
+    ) -> Dict[str, int]:
         """Incrementally index Markdown notes and [[wikilink]]/tag edges into SQLiteMemoryStore."""
         if not self.is_available() or store is None:
             return {"scanned": 0, "updated": 0, "skipped": 0}
 
-        snapshot = await asyncio.to_thread(self._read_vault_snapshot)
+        is_full_scan = not only_paths
+        cache_snapshot = dict(stat_cache) if stat_cache is not None else None
+        snapshot, failed_rels, failed_node_ids, failed_mem_ids = await asyncio.to_thread(
+            self._read_vault_snapshot, cache_snapshot, only_paths, store
+        )
         updated = 0
         skipped = 0
-        active_mem_ids: Set[str] = set()
-        active_node_ids: Set[str] = set()
+        active_mem_ids: Set[str] = set(failed_mem_ids)
+        active_node_ids: Set[str] = set(failed_node_ids)
+        seen_rels: Set[str] = set()
 
-        # Detect duplicate stems so distinct folders do not collide in kg_nodes
-        stem_counts: Dict[str, int] = {}
-        for fpath, _, _, _ in snapshot:
-            st = canonical_node_id(fpath.stem)
-            if st:
-                stem_counts[st] = stem_counts.get(st, 0) + 1
-
-        for fpath, rel_posix, mtime, raw_text in snapshot:
-            stem_id = canonical_node_id(fpath.stem)
-            if not stem_id:
-                continue
-            node_id = stem_id if stem_counts.get(stem_id, 0) <= 1 else canonical_node_id(rel_posix[:-3])
+        for fpath, rel_posix, mtime, sig, raw_text, cached_digest, node_id, existing in snapshot:
+            seen_rels.add(rel_posix)
             rel_hash = hashlib.sha256(rel_posix.encode("utf-8", errors="replace")).hexdigest()[:16]
             mem_id = f"obs-{rel_hash}"
+
+            if (
+                raw_text is None
+                and cached_digest is not None
+                and existing
+                and existing.get("content_hash") == cached_digest
+                and existing.get("vault_rel_path") == rel_posix
+            ):
+                active_node_ids.add(node_id)
+                active_mem_ids.add(mem_id)
+                skipped += 1
+                continue
+
+            if raw_text is None:
+                try:
+                    raw_text = await asyncio.to_thread(fpath.read_text, encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    if is_full_scan:
+                        failed_rels.add(rel_posix)
+                        active_node_ids.add(node_id)
+                        active_mem_ids.add(mem_id)
+                    logger.debug("Failed reading Obsidian note %s: %s", rel_posix, exc)
+                    continue
 
             tomb_ledger = getattr(store, "tombstone_ledger", None)
             if tomb_ledger is not None and tomb_ledger.is_tombstoned(mem_id, raw_text):
@@ -276,21 +503,20 @@ class ObsidianVault:
             active_mem_ids.add(mem_id)
 
             digest = hashlib.sha256(raw_text.encode("utf-8", errors="replace")).hexdigest()
-            existing = None
-            if hasattr(store, "get_kg_node_sync"):
-                existing = store.get_kg_node_sync(node_id)
             if existing and existing.get("content_hash") == digest and existing.get("vault_rel_path") == rel_posix:
+                if stat_cache is not None:
+                    stat_cache[rel_posix] = (sig[0], sig[1], digest)
                 skipped += 1
                 continue
 
             parsed = parse_markdown_note(raw_text, fallback_title=fpath.stem)
-            summary_body = parsed.body.strip()
+            summary_body = clean_markdown_excerpt(parsed.body, title=parsed.title)
             if len(summary_body) > 4000:
                 summary_body = summary_body[:3997] + "..."
 
             record = MemoryRecord(
                 id=mem_id,
-                content=f"# {parsed.title}\n{summary_body}" if summary_body else parsed.title,
+                content=f"{parsed.title}\n{summary_body}" if summary_body else parsed.title,
                 source="obsidian_vault",
                 category="obsidian_note",
                 metadata={
@@ -349,9 +575,17 @@ class ObsidianVault:
                     if alias_id and alias_id != node_id:
                         await store.register_kg_alias(alias_id, node_id, confidence=1.0)
 
+            if stat_cache is not None:
+                stat_cache[rel_posix] = (sig[0], sig[1], digest)
             updated += 1
 
-        if hasattr(store, "prune_stale_obsidian_notes"):
+        if is_full_scan and stat_cache is not None:
+            keep_rels = seen_rels | failed_rels
+            for rel_key in list(stat_cache.keys()):
+                if rel_key not in keep_rels:
+                    stat_cache.pop(rel_key, None)
+
+        if is_full_scan and hasattr(store, "prune_stale_obsidian_notes"):
             try:
                 await store.prune_stale_obsidian_notes(active_mem_ids, active_node_ids)
             except Exception as prune_err:

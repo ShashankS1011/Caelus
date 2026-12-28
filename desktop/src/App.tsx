@@ -1,24 +1,55 @@
-import { useState, useEffect, useRef } from "react";
+import { Suspense, lazy, useState, useEffect, useRef } from "react";
 import "./App.css";
 import { Sidebar, DashboardRoute } from "./components/dashboard/Sidebar";
 import { Header, TelemetrySnapshot } from "./components/dashboard/Header";
 import { ConversationPage, ChatMessage, ChatThread, ToolTraceEntry } from "./components/dashboard/pages/ConversationPage";
 import { fetchWorkspaceFiles } from "./utils/fileIndex";
-import { ShadowRuleItem } from "./components/dashboard/pages/ObservatoryPage";
-import { SpecialistRoleId } from "./components/dashboard/pages/AgentsPage";
-import { SettingsPage, SettingsCategory } from "./components/dashboard/pages/SettingsPage";
-import { GuidePage } from "./components/dashboard/pages/GuidePage";
-import { KnowledgePage, KnowledgeTab } from "./components/dashboard/pages/KnowledgePage";
-import { TasksProjectsPage, TasksTab } from "./components/dashboard/pages/TasksProjectsPage";
+import { SwarmTaskPayload, formatSwarmResultMarkdown } from "./utils/swarmCommand";
+import type { ShadowRuleItem } from "./components/dashboard/pages/ObservatoryPage";
+import type { SpecialistRoleId } from "./components/dashboard/pages/AgentsPage";
+import type { SettingsCategory } from "./components/dashboard/pages/SettingsPage";
+import type { KnowledgeTab } from "./components/dashboard/pages/KnowledgePage";
+import type { TasksTab } from "./components/dashboard/pages/TasksProjectsPage";
 import { IntegrationsPage } from "./components/dashboard/pages/IntegrationsPage";
-import { ContextualInspector } from "./components/dashboard/ContextualInspector";
+import {
+  SwarmProgressStrip,
+  INITIAL_SWARM_STATE,
+  SwarmProgressEventPayload,
+  SwarmProgressState,
+  applySwarmProgressEvent,
+  dismissSwarmState,
+} from "./components/dashboard/SwarmProgressStrip";
 import { CompanionOrb, CompanionVisualState } from "./components/companion/CompanionOrb";
 import { SpeechBubble } from "./components/companion/SpeechBubble";
 import { StateSelector } from "./components/companion/StateSelector";
-import { SecurityClearanceModal, ApprovalRequest } from "./components/modals/SecurityClearanceModal";
-import { CommandPaletteModal } from "./components/modals/CommandPaletteModal";
+import type { ApprovalRequest } from "./components/modals/SecurityClearanceModal";
 import { CharacterFamily } from "./components/characters/CelestialCharacters";
-import { OnboardingFlow, OnboardingStatePayload } from "./components/onboarding/OnboardingFlow";
+import type { OnboardingStatePayload } from "./components/onboarding/OnboardingFlow";
+
+const SettingsPage = lazy(() =>
+  import("./components/dashboard/pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+const GuidePage = lazy(() =>
+  import("./components/dashboard/pages/GuidePage").then((m) => ({ default: m.GuidePage })),
+);
+const KnowledgePage = lazy(() =>
+  import("./components/dashboard/pages/KnowledgePage").then((m) => ({ default: m.KnowledgePage })),
+);
+const TasksProjectsPage = lazy(() =>
+  import("./components/dashboard/pages/TasksProjectsPage").then((m) => ({ default: m.TasksProjectsPage })),
+);
+const ContextualInspector = lazy(() =>
+  import("./components/dashboard/ContextualInspector").then((m) => ({ default: m.ContextualInspector })),
+);
+const SecurityClearanceModal = lazy(() =>
+  import("./components/modals/SecurityClearanceModal").then((m) => ({ default: m.SecurityClearanceModal })),
+);
+const CommandPaletteModal = lazy(() =>
+  import("./components/modals/CommandPaletteModal").then((m) => ({ default: m.CommandPaletteModal })),
+);
+const OnboardingFlow = lazy(() =>
+  import("./components/onboarding/OnboardingFlow").then((m) => ({ default: m.OnboardingFlow })),
+);
 
 export default function App() {
   // Navigation & Layout State (restore pending route if main window was rebuilt from tray/companion)
@@ -41,6 +72,7 @@ export default function App() {
   const [guideOpen, setGuideOpen] = useState(false);
   const [unreadAlerts, setUnreadAlerts] = useState(0);
   const [proactiveToast, setProactiveToast] = useState<{ title: string; body: string } | null>(null);
+  const [swarmState, setSwarmState] = useState<SwarmProgressState>(INITIAL_SWARM_STATE);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [companionVisible, setCompanionVisible] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -181,6 +213,32 @@ export default function App() {
   const activeTurnSeqRef = useRef(0);
   const activeTurnThreadIdRef = useRef<string | null>(null);
   const [streamingText, setStreamingText] = useState("");
+  const streamingTextRef = useRef("");
+  const streamingRafRef = useRef<number | null>(null);
+  const cancelStreamingRaf = () => {
+    if (streamingRafRef.current !== null) {
+      cancelAnimationFrame(streamingRafRef.current);
+      streamingRafRef.current = null;
+    }
+  };
+  const flushStreamingText = () => {
+    cancelStreamingRaf();
+    setStreamingText(streamingTextRef.current);
+  };
+  const resetStreamingText = () => {
+    cancelStreamingRaf();
+    streamingTextRef.current = "";
+    setStreamingText("");
+  };
+  const queueStreamingDelta = (delta: string) => {
+    streamingTextRef.current += delta;
+    if (streamingRafRef.current !== null) return;
+    streamingRafRef.current = requestAnimationFrame(() => {
+      streamingRafRef.current = null;
+      setStreamingText(streamingTextRef.current);
+    });
+  };
+  useEffect(() => () => cancelStreamingRaf(), []);
   const [streamingStatus, setStreamingStatus] = useState("");
   const [loadingModel, setLoadingModel] = useState<string | null>(null);
   const [streamingTraces, setStreamingTraces] = useState<ToolTraceEntry[]>([]);
@@ -190,6 +248,11 @@ export default function App() {
   const [onboardingState, setOnboardingState] = useState<OnboardingStatePayload | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [onboardingLoaded, setOnboardingLoaded] = useState(false);
+  const onboardingLoadedRef = useRef(false);
+  const healthInFlightRef = useRef(false);
+  useEffect(() => {
+    if (onboardingLoaded) onboardingLoadedRef.current = true;
+  }, [onboardingLoaded]);
   const [daemonBootDiag, setDaemonBootDiag] = useState<{ status: string; error?: string | null; pid?: number | null; interpreter?: string | null } | null>(null);
   const [daemonCommit, setDaemonCommit] = useState("");
   const [daemonStartedAt, setDaemonStartedAt] = useState("");
@@ -245,7 +308,6 @@ export default function App() {
     return [initialThread];
   });
   const threadsRef = useRef<ChatThread[]>(threads);
-  threadsRef.current = threads;
   const [activeThreadId, setActiveThreadId] = useState<string>(initialThread.id);
   const activeThreadIdRef = useRef<string>(activeThreadId);
   activeThreadIdRef.current = activeThreadId;
@@ -268,9 +330,22 @@ export default function App() {
     } catch {}
   };
 
+  const applyThreadsUpdate = (
+    updater: (prev: ChatThread[]) => ChatThread[],
+    shouldPersist = true,
+  ): ChatThread[] => {
+    const prev = threadsRef.current;
+    const next = updater(prev);
+    if (next === prev) return prev;
+    threadsRef.current = next;
+    setThreads(next);
+    if (shouldPersist) persistThreads(next);
+    return next;
+  };
+
   const syncEmptyThreadGreeting = (fam: CharacterFamily) => {
     const tid = activeThreadIdRef.current;
-    setThreads((prevThreads) => {
+    applyThreadsUpdate((prevThreads) => {
       let changed = false;
       const nextThreads = prevThreads.map((t) => {
         if (t.id !== tid) return t;
@@ -283,7 +358,6 @@ export default function App() {
         changed = true;
         return { ...t, companion: fam, messages: [createGreetingMessage(fam)] };
       });
-      if (changed) persistThreads(nextThreads);
       return changed ? nextThreads : prevThreads;
     });
   };
@@ -291,8 +365,8 @@ export default function App() {
   const setMessages = (updater: ChatMessage[] | ((prev: ChatMessage[]) => ChatMessage[])) => {
     const targetTid = activeThreadIdRef.current;
     const curFam = characterFamilyRef.current;
-    setThreads((prevThreads) => {
-      const nextThreads = prevThreads.map((t) => {
+    applyThreadsUpdate((prevThreads) =>
+      prevThreads.map((t) => {
         if (t.id !== targetTid) return t;
         const nextMsgs = typeof updater === "function" ? updater(t.messages) : updater;
         const firstUser = nextMsgs.find((m) => m.role === "user");
@@ -307,10 +381,8 @@ export default function App() {
           updatedAt: Date.now(),
           messages: nextMsgs,
         };
-      });
-      persistThreads(nextThreads);
-      return nextThreads;
-    });
+      }),
+    );
   };
 
   const handleNewThread = () => {
@@ -323,7 +395,8 @@ export default function App() {
       updatedAt: Date.now(),
       messages: [createGreetingMessage(characterFamily, userName, "chat")],
     };
-    setThreads((prev) => [fresh, ...prev]);
+    applyThreadsUpdate((prev) => [fresh, ...prev], false);
+    activeThreadIdRef.current = fresh.id;
     setActiveThreadId(fresh.id);
   };
 
@@ -354,7 +427,7 @@ export default function App() {
       updatedAt: Date.now(),
       messages: [createGreetingMessage(characterFamilyRef.current, userName, "project", cleanPath)],
     };
-    setThreads((prev) => [fresh, ...prev]);
+    applyThreadsUpdate((prev) => [fresh, ...prev], false);
     activeThreadIdRef.current = fresh.id;
     setActiveThreadId(fresh.id);
     handleSelectRole("architect");
@@ -372,8 +445,8 @@ export default function App() {
       if (!picked || !picked.trim()) return;
       const cleanPath = picked.trim();
       await invoke("set_workspace_root", { path: cleanPath });
-      setThreads((prev) => {
-        const nextThreads = prev.map((t) => {
+      applyThreadsUpdate((prev) =>
+        prev.map((t) => {
           if (t.id !== threadId) return t;
           const oldFolder = t.workspaceRoot ? folderBaseName(t.workspaceRoot) : "";
           const nextTitle =
@@ -387,10 +460,8 @@ export default function App() {
             workspaceRoot: cleanPath,
             updatedAt: Date.now(),
           };
-        });
-        persistThreads(nextThreads);
-        return nextThreads;
-      });
+        }),
+      );
       void refreshWorkspaceFiles();
     } catch (err) {
       setSpeechBubbleText(`Could not change project folder: ${String(err)}`);
@@ -403,6 +474,9 @@ export default function App() {
     const found = threadsRef.current.find((t) => t.id === threadId);
     if (found && found.companion && found.companion !== characterFamilyRef.current) {
       handleSelectFamily(found.companion);
+    }
+    if (found?.mode === "project" && specialistRole !== "architect") {
+      handleSelectRole("architect");
     }
     if (
       found?.mode === "project" &&
@@ -425,38 +499,77 @@ export default function App() {
         .then(({ invoke }) => invoke("clear_session", { sessionId: threadId }))
         .catch(() => {});
     }
-    setThreads((prev) => {
-      const remaining = prev.filter((t) => t.id !== threadId);
-      if (remaining.length === 0) {
-        const fresh: ChatThread = {
-          id: `chat_${Date.now()}`,
-          title: "New chat",
-          companion: characterFamily,
-          mode: "chat",
-          createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-          updatedAt: Date.now(),
-          messages: [createGreetingMessage(characterFamily, userName, "chat")],
-        };
-        setActiveThreadId(fresh.id);
-        try {
-          localStorage.removeItem("caelus_chat_threads");
-        } catch {}
-        return [fresh];
-      }
-      if (activeThreadId === threadId) {
-        setActiveThreadId(remaining[0].id);
-      }
+    const remaining = threadsRef.current.filter((t) => t.id !== threadId);
+    if (remaining.length === 0) {
+      const fresh: ChatThread = {
+        id: `chat_${Date.now()}`,
+        title: "New chat",
+        companion: characterFamily,
+        mode: "chat",
+        createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        updatedAt: Date.now(),
+        messages: [createGreetingMessage(characterFamily, userName, "chat")],
+      };
+      threadsRef.current = [fresh];
+      setThreads([fresh]);
+      activeThreadIdRef.current = fresh.id;
+      setActiveThreadId(fresh.id);
       try {
-        const persistable = remaining.filter((t) => t.messages.some((m) => m.role === "user"));
-        localStorage.setItem("caelus_chat_threads", JSON.stringify(persistable.slice(0, 40)));
+        localStorage.removeItem("caelus_chat_threads");
       } catch {}
-      return remaining;
-    });
+      return;
+    }
+    threadsRef.current = remaining;
+    setThreads(remaining);
+    if (activeThreadIdRef.current === threadId) {
+      activeThreadIdRef.current = remaining[0].id;
+      setActiveThreadId(remaining[0].id);
+    }
+    persistThreads(remaining);
   };
+
+  const handleClearThread = async (threadId?: string) => {
+    const targetId = threadId || activeThreadIdRef.current;
+    if (!targetId) return;
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("clear_session", { sessionId: targetId });
+      } catch {}
+    }
+    applyThreadsUpdate((prev) =>
+      prev.map((t) => {
+        if (t.id !== targetId) return t;
+        const clearedMsg: ChatMessage = {
+          id: `m_clear_${Date.now()}`,
+          role: "assistant",
+          companion: characterFamilyRef.current,
+          content:
+            t.mode === "project" && t.workspaceRoot
+              ? `Session cleared. Project workspace remains attached: ${t.workspaceRoot}.`
+              : "Session cleared. Ready for a fresh conversation.",
+          timestamp: "Just now",
+        };
+        return {
+          ...t,
+          updatedAt: Date.now(),
+          messages: [clearedMsg],
+        };
+      }),
+    );
+    setSpeechBubbleText("Session history cleared.");
+  };
+
   const [isGenerating, setIsGenerating] = useState(false);
+  const isGeneratingRef = useRef(false);
+  isGeneratingRef.current = isGenerating;
 
   // Security Clearance Modal Queue & Shadow Rules State
   const [approvalQueue, setApprovalQueue] = useState<ApprovalRequest[]>([]);
+  const approvalQueueRef = useRef<ApprovalRequest[]>([]);
+  useEffect(() => {
+    approvalQueueRef.current = approvalQueue;
+  }, [approvalQueue]);
   const approvalRequest = approvalQueue[0] || null;
   const [shadowRules, setShadowRules] = useState<ShadowRuleItem[]>([]);
 
@@ -465,10 +578,12 @@ export default function App() {
     let unlistenNav: (() => void) | undefined;
     let unlistenFam: (() => void) | undefined;
     let unlistenApproval: (() => void) | undefined;
+    let unlistenApprovalResolved: (() => void) | undefined;
     let unlistenDaemonEvt: (() => void) | undefined;
     let unlistenPinBtw: (() => void) | undefined;
     let unlistenAbort: (() => void) | undefined;
     let unlistenProactive: (() => void) | undefined;
+    let unlistenSwarm: (() => void) | undefined;
 
     const appendBtwPin = (pin: { prompt?: string; reply?: string }) => {
       const promptText = pin?.prompt;
@@ -541,17 +656,45 @@ export default function App() {
               timeout_sec: p.timeout_sec,
               requires_double_confirmation: !!p.requires_double_confirmation,
             };
-            setApprovalQueue((prev) =>
-              prev.some((q) => q.id === mappedReq.id) ? prev : [...prev, mappedReq],
-            );
+            setApprovalQueue((prev) => {
+              if (prev.some((q) => q.id === mappedReq.id)) return prev;
+              const next = [...prev, mappedReq];
+              approvalQueueRef.current = next;
+              return next;
+            });
             setCompanionState("APPROVAL");
           });
           if (cancelled) { u3(); return; }
           unlistenApproval = u3;
 
+          const uApprovalResolved = await listen<{ id?: string; request_id?: string }>(
+            "caelus://approval-resolved",
+            (e) => {
+              const resolvedId = String(e.payload?.id || e.payload?.request_id || "").trim();
+              if (!resolvedId) return;
+              const prevSnapshot = approvalQueueRef.current;
+              const hadItem = prevSnapshot.some((item) => item.id === resolvedId);
+              const nextSnapshot = prevSnapshot.filter((item) => item.id !== resolvedId);
+              approvalQueueRef.current = nextSnapshot;
+              setApprovalQueue((prev) => {
+                const next = prev.filter((item) => item.id !== resolvedId);
+                approvalQueueRef.current = next;
+                return next;
+              });
+              if (hadItem && nextSnapshot.length === 0) {
+                setCompanionState((prev) =>
+                  prev === "APPROVAL" ? (isGeneratingRef.current ? "THINKING" : "IDLE") : prev,
+                );
+              }
+            },
+          );
+          if (cancelled) { uApprovalResolved(); return; }
+          unlistenApprovalResolved = uApprovalResolved;
+
           const uAbort = await listen("caelus://emergency-abort", () => {
             turnCancelledRef.current = true;
             setIsGenerating(false);
+            approvalQueueRef.current = [];
             setApprovalQueue([]);
             setCompanionState("IDLE");
             setSpeechBubbleText("Emergency UIA abort triggered (Ctrl+Alt+Esc).");
@@ -568,6 +711,13 @@ export default function App() {
           });
           if (cancelled) { uProactive(); return; }
           unlistenProactive = uProactive;
+
+          const uSwarm = await listen<SwarmProgressEventPayload>("caelus://swarm-progress", (e) => {
+            if (cancelled) return;
+            setSwarmState((prev) => applySwarmProgressEvent(prev, e.payload));
+          });
+          if (cancelled) { uSwarm(); return; }
+          unlistenSwarm = uSwarm;
 
           // Flush any approvals that arrived while main window was closed/booting
           const { invoke } = await import("@tauri-apps/api/core");
@@ -601,7 +751,9 @@ export default function App() {
               });
               setApprovalQueue((prev) => {
                 const existing = new Set(prev.map((x) => x.id));
-                return [...prev, ...mapped.filter((m) => !existing.has(m.id))];
+                const next = [...prev, ...mapped.filter((m) => !existing.has(m.id))];
+                approvalQueueRef.current = next;
+                return next;
               });
               setCompanionState("APPROVAL");
             })
@@ -641,25 +793,31 @@ export default function App() {
       if (unlistenNav) unlistenNav();
       if (unlistenFam) unlistenFam();
       if (unlistenApproval) unlistenApproval();
+      if (unlistenApprovalResolved) unlistenApprovalResolved();
       if (unlistenDaemonEvt) unlistenDaemonEvt();
       if (unlistenPinBtw) unlistenPinBtw();
       if (unlistenAbort) unlistenAbort();
       if (unlistenProactive) unlistenProactive();
+      if (unlistenSwarm) unlistenSwarm();
     };
   }, []);
 
   // Poll daemon health over Win32 Named Pipe via Tauri IPC if available
-  const checkHealth = async () => {
+  const checkHealth = async (isCancelled?: () => boolean) => {
+    if (healthInFlightRef.current) return;
+    healthInFlightRef.current = true;
     try {
       if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
         const { invoke } = await import("@tauri-apps/api/core");
+        if (isCancelled?.()) return;
         try {
           const boot = await invoke<{ status: string; error?: string | null; pid?: number | null; interpreter?: string | null }>("get_daemon_diagnostics");
+          if (isCancelled?.()) return;
           setDaemonBootDiag(boot);
           if (boot.status === "boot_error" && boot.error) {
             setSpeechBubbleText(`Daemon boot error: ${boot.error}`);
             try {
-              if (!onboardingLoaded && !localStorage.getItem("caelus_onboarding_completed")) {
+              if (!onboardingLoadedRef.current && !localStorage.getItem("caelus_onboarding_completed")) {
                 setShowOnboarding(true);
               }
             } catch {}
@@ -683,6 +841,7 @@ export default function App() {
           active_companion?: string;
           version: string;
         }>("get_daemon_health");
+        if (isCancelled?.()) return;
 
         const connected = res.status === "running";
         setDaemonConnected(connected);
@@ -725,9 +884,11 @@ export default function App() {
           setSpecialistRole(res.active_role as SpecialistRoleId);
         }
 
-        if (connected && !onboardingLoaded) {
+        if (connected && !onboardingLoadedRef.current) {
           try {
             const onb = await invoke<OnboardingStatePayload>("get_onboarding_state");
+            if (isCancelled?.()) return;
+            onboardingLoadedRef.current = true;
             setOnboardingState(onb);
             setOnboardingLoaded(true);
             if (onb.user_name) setUserName(onb.user_name);
@@ -747,7 +908,9 @@ export default function App() {
         setAuditLocked(false);
       }
     } catch {
-      setDaemonConnected(false);
+      if (!isCancelled?.()) setDaemonConnected(false);
+    } finally {
+      healthInFlightRef.current = false;
     }
   };
 
@@ -755,33 +918,35 @@ export default function App() {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      import("@tauri-apps/api/event").then(({ listen }) => {
-        listen<{
-          session_id?: string;
-          ephemeral?: boolean;
-          ttft_ms?: number | null;
-          tokens_per_second?: number | null;
-          total_tokens?: number | null;
-          cache_hit_ratio?: number | null;
-        }>("caelus://telemetry", (event) => {
-          const p = event.payload;
-          if (!p || p.ephemeral) return;
-          const expectedSid = activeTurnThreadIdRef.current || activeThreadIdRef.current;
-          if (p.session_id && p.session_id !== expectedSid && p.session_id !== "desktop-client") return;
-          setTelemetry({
-            ttftMs: p.ttft_ms ?? null,
-            tokensPerSecond: p.tokens_per_second ?? null,
-            totalTokens: p.total_tokens ?? null,
-            cacheHitRatio: p.cache_hit_ratio ?? null,
-          });
-        }).then((fn) => {
-          if (cancelled) {
-            fn();
-          } else {
-            unlisten = fn;
-          }
-        });
-      });
+      import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen<{
+            session_id?: string;
+            ephemeral?: boolean;
+            ttft_ms?: number | null;
+            tokens_per_second?: number | null;
+            total_tokens?: number | null;
+            cache_hit_ratio?: number | null;
+          }>("caelus://telemetry", (event) => {
+            const p = event.payload;
+            if (!p || p.ephemeral) return;
+            const expectedSid = activeTurnThreadIdRef.current || activeThreadIdRef.current;
+            if (p.session_id && p.session_id !== expectedSid && p.session_id !== "desktop-client") return;
+            setTelemetry({
+              ttftMs: p.ttft_ms ?? null,
+              tokensPerSecond: p.tokens_per_second ?? null,
+              totalTokens: p.total_tokens ?? null,
+              cacheHitRatio: p.cache_hit_ratio ?? null,
+            });
+          }).then((fn) => {
+            if (cancelled) {
+              fn();
+            } else {
+              unlisten = fn;
+            }
+          })
+        )
+        .catch((e) => console.warn("[App] Telemetry listener error:", e));
     }
     return () => {
       cancelled = true;
@@ -807,9 +972,10 @@ export default function App() {
       msg: ChatMessage,
     ) => {
       const voiceFam = parseVoiceCompanion(sid);
-      setThreads((prevThreads) => {
-        if (sid && !sid.startsWith("voice-ptt")) {
-          const nextThreads = prevThreads.map((t) =>
+      const prevThreads = threadsRef.current;
+      if (sid && !sid.startsWith("voice-ptt")) {
+        applyThreadsUpdate(() =>
+          prevThreads.map((t) =>
             t.id === sid
               ? {
                   ...t,
@@ -821,40 +987,42 @@ export default function App() {
                   messages: [...t.messages, msg],
                 }
               : t,
-          );
-          persistThreads(nextThreads);
-          return nextThreads;
+          ),
+        );
+        return;
+      }
+      const targetFam = voiceFam ?? characterFamilyRef.current;
+      const active = prevThreads.find((t) => t.id === activeThreadIdRef.current);
+      const targetThread =
+        active && (!voiceFam || active.companion === voiceFam)
+          ? active
+          : prevThreads.find((t) => t.companion === targetFam);
+      if (!targetThread) {
+        const fresh: ChatThread = {
+          id: `chat_voice_${targetFam}_${Date.now()}`,
+          title:
+            msg.role === "user"
+              ? msg.content.slice(0, 36) + (msg.content.length > 36 ? "..." : "")
+              : "New chat",
+          companion: targetFam,
+          createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          updatedAt: Date.now(),
+          messages: [msg],
+        };
+        applyThreadsUpdate((prev) => [fresh, ...prev]);
+        if (activeThreadIdRef.current !== fresh.id) {
+          activeThreadIdRef.current = fresh.id;
+          setActiveThreadId(fresh.id);
         }
-        const targetFam = voiceFam ?? characterFamilyRef.current;
-        const active = prevThreads.find((t) => t.id === activeThreadIdRef.current);
-        let targetThread =
-          active && (!voiceFam || active.companion === voiceFam)
-            ? active
-            : prevThreads.find((t) => t.companion === targetFam);
-        if (!targetThread) {
-          const fresh: ChatThread = {
-            id: `chat_voice_${targetFam}_${Date.now()}`,
-            title:
-              msg.role === "user"
-                ? msg.content.slice(0, 36) + (msg.content.length > 36 ? "..." : "")
-                : "New chat",
-            companion: targetFam,
-            createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-            updatedAt: Date.now(),
-            messages: [msg],
-          };
-          const nextThreads = [fresh, ...prevThreads];
-          persistThreads(nextThreads);
-          if (activeThreadIdRef.current !== fresh.id) {
-            setActiveThreadId(fresh.id);
-          }
-          return nextThreads;
-        }
-        const targetTid = targetThread.id;
-        if (activeThreadIdRef.current !== targetTid) {
-          setActiveThreadId(targetTid);
-        }
-        const nextThreads = prevThreads.map((t) =>
+        return;
+      }
+      const targetTid = targetThread.id;
+      if (activeThreadIdRef.current !== targetTid) {
+        activeThreadIdRef.current = targetTid;
+        setActiveThreadId(targetTid);
+      }
+      applyThreadsUpdate((prev) =>
+        prev.map((t) =>
           t.id === targetTid
             ? {
                 ...t,
@@ -866,74 +1034,81 @@ export default function App() {
                 messages: [...t.messages, msg],
               }
             : t,
-        );
-        persistThreads(nextThreads);
-        return nextThreads;
-      });
+        ),
+      );
     };
 
-    import("@tauri-apps/api/event").then(({ listen }) => {
-      listen<{ transcript?: string; session_id?: string; auto_sent?: boolean }>(
-        "caelus://voice-transcript",
-        (ev) => {
-          if (cancelled) return;
-          const p = ev.payload || {};
-          if (!p.auto_sent) return;
-          const text = String(p.transcript || "").trim();
-          if (!text) return;
-          const userMsg: ChatMessage = {
-            id: `vuser_${Date.now()}`,
-            role: "user",
-            content: text,
-            timestamp: "Just now",
-          };
-          appendVoiceMessage(p.session_id, userMsg);
-        },
-      ).then((fn) => {
-        if (cancelled) fn();
-        else unlistenTranscript = fn;
-      });
+    import("@tauri-apps/api/event")
+      .then(({ listen }) => {
+        listen<{ transcript?: string; session_id?: string; auto_sent?: boolean }>(
+          "caelus://voice-transcript",
+          (ev) => {
+            if (cancelled) return;
+            const p = ev.payload || {};
+            if (!p.auto_sent) return;
+            const text = String(p.transcript || "").trim();
+            if (!text) return;
+            const userMsg: ChatMessage = {
+              id: `vuser_${Date.now()}`,
+              role: "user",
+              content: text,
+              timestamp: "Just now",
+            };
+            appendVoiceMessage(p.session_id, userMsg);
+          },
+        )
+          .then((fn) => {
+            if (cancelled) fn();
+            else unlistenTranscript = fn;
+          })
+          .catch((e) => console.warn("[App] voice-transcript listener error:", e));
 
-      listen<{ reply?: string; session_id?: string }>(
-        "caelus://voice-reply",
-        (ev) => {
-          if (cancelled) return;
-          const p = ev.payload || {};
-          const text = String(p.reply || "").trim();
-          if (!text) return;
-          const asstMsg: ChatMessage = {
-            id: `vasst_${Date.now()}`,
-            role: "assistant",
-            content: text,
-            timestamp: "Just now",
-          };
-          appendVoiceMessage(p.session_id, asstMsg);
-        },
-      ).then((fn) => {
-        if (cancelled) fn();
-        else unlistenReply = fn;
-      });
-      listen<{ state?: string; error?: string; stage?: string; session_id?: string }>(
-        "caelus://voice-state",
-        (ev) => {
-          if (cancelled) return;
-          const p = ev.payload || {};
-          if (p.state !== "error") return;
-          const errText = String(p.error || "Voice turn failed.").trim();
-          const stageLabel = p.stage ? ` (${p.stage})` : "";
-          setSpeechBubbleText(`Voice error${stageLabel}: ${errText}`);
-          appendVoiceMessage(p.session_id, {
-            id: `verr_${Date.now()}`,
-            role: "assistant",
-            content: `Voice error${stageLabel}: ${errText}`,
-            timestamp: "Just now",
-          });
-        },
-      ).then((fn) => {
-        if (cancelled) fn();
-        else unlistenVoiceState = fn;
-      });
-    });
+        listen<{ reply?: string; session_id?: string }>(
+          "caelus://voice-reply",
+          (ev) => {
+            if (cancelled) return;
+            const p = ev.payload || {};
+            const text = String(p.reply || "").trim();
+            if (!text) return;
+            const asstMsg: ChatMessage = {
+              id: `vasst_${Date.now()}`,
+              role: "assistant",
+              content: text,
+              timestamp: "Just now",
+            };
+            appendVoiceMessage(p.session_id, asstMsg);
+          },
+        )
+          .then((fn) => {
+            if (cancelled) fn();
+            else unlistenReply = fn;
+          })
+          .catch((e) => console.warn("[App] voice-reply listener error:", e));
+
+        listen<{ state?: string; error?: string; stage?: string; session_id?: string }>(
+          "caelus://voice-state",
+          (ev) => {
+            if (cancelled) return;
+            const p = ev.payload || {};
+            if (p.state !== "error") return;
+            const errText = String(p.error || "Voice turn failed.").trim();
+            const stageLabel = p.stage ? ` (${p.stage})` : "";
+            setSpeechBubbleText(`Voice error${stageLabel}: ${errText}`);
+            appendVoiceMessage(p.session_id, {
+              id: `verr_${Date.now()}`,
+              role: "assistant",
+              content: `Voice error${stageLabel}: ${errText}`,
+              timestamp: "Just now",
+            });
+          },
+        )
+          .then((fn) => {
+            if (cancelled) fn();
+            else unlistenVoiceState = fn;
+          })
+          .catch((e) => console.warn("[App] voice-state listener error:", e));
+      })
+      .catch((e) => console.warn("[App] Voice listener import error:", e));
     return () => {
       cancelled = true;
       unlistenTranscript?.();
@@ -964,19 +1139,24 @@ export default function App() {
   }, [commandPaletteOpen, daemonConnected, workspaceFiles.length]);
 
   useEffect(() => {
-    checkHealth();
+    let cancelled = false;
+    const runCheck = () => {
+      if (!cancelled) void checkHealth(() => cancelled);
+    };
+    runCheck();
     const timer = setInterval(() => {
-      if (typeof document === "undefined" || !document.hidden) {
-        checkHealth();
+      if (!cancelled && (typeof document === "undefined" || !document.hidden)) {
+        runCheck();
       }
     }, 5000);
     const onVisibility = () => {
-      if (!document.hidden) {
-        checkHealth();
+      if (!cancelled && !document.hidden) {
+        runCheck();
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      cancelled = true;
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
@@ -1032,6 +1212,7 @@ export default function App() {
     roleOverride?: SpecialistRoleId,
     imageDataUrl?: string,
     chatModeOverride?: "chat" | "project",
+    displayText?: string,
   ): Promise<boolean> => {
     const targetThreadId = activeThreadIdRef.current;
     const targetThread = threadsRef.current.find((t) => t.id === targetThreadId);
@@ -1041,21 +1222,22 @@ export default function App() {
       effectiveChatMode === "project" ? targetThread?.workspaceRoot : undefined;
     activeTurnThreadIdRef.current = targetThreadId;
     turnCancelledRef.current = false;
-    setStreamingText("");
+    resetStreamingText();
     setStreamingStatus("");
     setLoadingModel(null);
     setStreamingTraces([]);
     setStreamingFailoverProvider(null);
     setStreamingThreadId(targetThreadId);
 
+    const visibleText = displayText ?? text;
     const userMsg: ChatMessage = {
       id: `usr_${Date.now()}`,
       role: "user",
-      content: text,
+      content: visibleText,
       timestamp: "Just now",
     };
-    setThreads((prevThreads) => {
-      const nextThreads = prevThreads.map((t) => {
+    applyThreadsUpdate((prevThreads) =>
+      prevThreads.map((t) => {
         if (t.id !== targetThreadId) return t;
         const nextMsgs = [...t.messages, userMsg];
         const firstUser = nextMsgs.find((m) => m.role === "user");
@@ -1072,10 +1254,8 @@ export default function App() {
           updatedAt: Date.now(),
           messages: nextMsgs,
         };
-      });
-      persistThreads(nextThreads);
-      return nextThreads;
-    });
+      }),
+    );
 
     setIsGenerating(true);
     setCompanionState("THINKING");
@@ -1103,9 +1283,9 @@ export default function App() {
           const p = ev.payload;
           if (!p || p.ephemeral) return;
           if (p.sessionId && p.sessionId !== targetThreadId) return;
-          if (p.delta) {
+          if (typeof p.delta === "string" && p.delta) {
             setLoadingModel(null);
-            setStreamingText((prev) => prev + p.delta);
+            queueStreamingDelta(p.delta);
           }
         });
         unlistenTurnEvent = await listen<{
@@ -1114,6 +1294,7 @@ export default function App() {
           call_id?: string;
           status?: string;
           notice?: boolean;
+          notices?: string[];
           summary?: string;
           duration_ms?: number | null;
           is_cached?: boolean;
@@ -1130,7 +1311,7 @@ export default function App() {
           if (p.sessionId && p.sessionId !== targetThreadId) return;
           if (p.event === "reset") {
             setLoadingModel(null);
-            setStreamingText("");
+            resetStreamingText();
             if (p.failover_provider) {
               failoverProviderUsed = p.failover_provider;
               setStreamingFailoverProvider(failoverProviderUsed);
@@ -1143,11 +1324,18 @@ export default function App() {
             if (p.notice && !collectedNotices.includes(p.status)) {
               collectedNotices.push(p.status);
             }
-          } else if (p.event === "model_loading") {
+          } else if (p.event === "turn_completed" && Array.isArray(p.notices)) {
+          for (const notice of p.notices) {
+            if (notice && !collectedNotices.includes(notice)) {
+              collectedNotices.push(notice);
+            }
+          }
+        } else if (p.event === "model_loading") {
             setStreamingStatus((p as { message?: string }).message || "Waking up the local model...");
             setLoadingModel((p as { model?: string }).model || "");
           } else if (p.event === "cancelled") {
             turnCancelledRef.current = true;
+            cancelStreamingRaf();
           } else if (p.event === "provenance" && Array.isArray(p.citations)) {
             for (const c of p.citations) {
               collectedCitations.push(c);
@@ -1191,7 +1379,9 @@ export default function App() {
           workspaceRoot: effectiveWorkspaceRoot,
         });
         if (activeTurnSeqRef.current !== myTurnSeq) return false;
+        flushStreamingText();
         const wasCancelled = turnCancelledRef.current;
+        const safeReply = typeof reply === "string" ? reply : "";
         setCompanionState(wasCancelled ? "IDLE" : "SUCCESS");
         const allToolsFailed =
           collectedTraces.length > 0 && collectedTraces.every((tr) => tr.status === "failed");
@@ -1199,7 +1389,7 @@ export default function App() {
           id: `asst_${Date.now()}`,
           role: "assistant",
           companion: characterFamilyRef.current,
-          content: reply || (wasCancelled ? "Turn cancelled by operator." : ""),
+          content: safeReply || (wasCancelled ? "Turn cancelled by operator." : ""),
           timestamp: "Just now",
           isInterrupted: wasCancelled,
           failoverProvider: failoverProviderUsed,
@@ -1210,17 +1400,15 @@ export default function App() {
               ? [...collectedCitations]
               : undefined,
         };
-        setThreads((prevThreads) => {
-          const nextThreads = prevThreads.map((t) =>
+        applyThreadsUpdate((prevThreads) =>
+          prevThreads.map((t) =>
             t.id === targetThreadId
               ? { ...t, updatedAt: Date.now(), messages: [...t.messages, asstMsg] }
               : t,
-          );
-          persistThreads(nextThreads);
-          return nextThreads;
-        });
+          ),
+        );
         if (!wasCancelled) {
-          setSpeechBubbleText(reply.slice(0, 100) + (reply.length > 100 ? "..." : ""));
+          setSpeechBubbleText(safeReply.slice(0, 100) + (safeReply.length > 100 ? "..." : ""));
           setTimeout(() => setCompanionState("IDLE"), 2000);
         }
       } else {
@@ -1245,6 +1433,7 @@ export default function App() {
       return true;
     } catch (err) {
       if (activeTurnSeqRef.current !== myTurnSeq) return false;
+      cancelStreamingRaf();
       const errText = `Could not complete response: ${String(err)}`;
       setCompanionState("ERROR");
       setSpeechBubbleText(errText);
@@ -1254,22 +1443,167 @@ export default function App() {
         content: errText,
         timestamp: "Just now",
       };
-      setThreads((prevThreads) => {
-        const nextThreads = prevThreads.map((t) =>
+      applyThreadsUpdate((prevThreads) =>
+        prevThreads.map((t) =>
           t.id === targetThreadId
             ? { ...t, updatedAt: Date.now(), messages: [...t.messages, errMsg] }
             : t,
-        );
-        persistThreads(nextThreads);
-        return nextThreads;
-      });
+        ),
+      );
       return false;
     } finally {
       if (unlistenTurnEvent) unlistenTurnEvent();
       if (unlistenStreamDelta) unlistenStreamDelta();
       if (activeTurnSeqRef.current === myTurnSeq) {
         activeTurnThreadIdRef.current = null;
-        setStreamingText("");
+        resetStreamingText();
+        setStreamingStatus("");
+        setLoadingModel(null);
+        setStreamingTraces([]);
+        setStreamingFailoverProvider(null);
+        setStreamingThreadId(null);
+        setIsGenerating(false);
+      }
+    }
+  };
+
+  const handleRunDirectSwarm = async (
+    tasks: SwarmTaskPayload[],
+    maxConcurrency: number,
+    displayPrompt: string,
+  ): Promise<boolean> => {
+    if (isGenerating || tasks.length === 0) return false;
+    const targetThreadId = activeThreadIdRef.current;
+    activeTurnThreadIdRef.current = targetThreadId;
+    turnCancelledRef.current = false;
+    resetStreamingText();
+    setStreamingStatus(`Running swarm (${tasks.length} parallel workers)...`);
+    setLoadingModel(null);
+    setStreamingTraces([]);
+    setStreamingFailoverProvider(null);
+    setStreamingThreadId(targetThreadId);
+
+    const userMsg: ChatMessage = {
+      id: `usr_${Date.now()}`,
+      role: "user",
+      content: displayPrompt,
+      timestamp: "Just now",
+    };
+    applyThreadsUpdate((prevThreads) =>
+      prevThreads.map((t) => {
+        if (t.id !== targetThreadId) return t;
+        const nextMsgs = [...t.messages, userMsg];
+        const firstUser = nextMsgs.find((m) => m.role === "user");
+        const nextTitle = firstUser
+          ? firstUser.content.slice(0, 36) + (firstUser.content.length > 36 ? "..." : "")
+          : t.title;
+        const hadUser = t.messages.some((m) => m.role === "user");
+        return {
+          ...t,
+          title: nextTitle,
+          mode: "project",
+          companion: hadUser ? t.companion : characterFamilyRef.current,
+          updatedAt: Date.now(),
+          messages: nextMsgs,
+        };
+      }),
+    );
+
+    setIsGenerating(true);
+    setCompanionState("WORKING");
+    setSpeechBubbleText(`Running swarm with ${tasks.length} parallel workers...`);
+    setShowSpeechBubble(true);
+
+    setSwarmState({
+      swarmId: `pending_${Date.now()}`,
+      active: true,
+      dismissed: false,
+      workers: Object.fromEntries(
+        tasks.map((t) => [
+          t.task_id,
+          {
+            task_id: t.task_id,
+            companion_id: t.companion_id,
+            role_id: t.role_id,
+            status: "running" as const,
+            detail: "Queued worker...",
+          },
+        ]),
+      ),
+      succeeded: 0,
+      failed: 0,
+      status: "running",
+    });
+
+    const myTurnSeq = ++activeTurnSeqRef.current;
+    try {
+      let content: string;
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const result = await invoke<unknown>("run_companion_swarm", {
+          tasks,
+          maxConcurrency,
+          parentSessionId: targetThreadId,
+        });
+        if (activeTurnSeqRef.current !== myTurnSeq) return false;
+        content = formatSwarmResultMarkdown(result);
+      } else {
+        content = formatSwarmResultMarkdown({
+          succeeded: tasks.length,
+          failed: 0,
+          merged_summary: tasks
+            .map((t) => `[${t.companion_id.toUpperCase()} / ${t.role_id}]\nPreview mode: ${t.prompt}`)
+            .join("\n\n"),
+        });
+      }
+
+      const asstMsg: ChatMessage = {
+        id: `asst_${Date.now()}`,
+        role: "assistant",
+        companion: characterFamilyRef.current,
+        content,
+        timestamp: "Just now",
+      };
+      applyThreadsUpdate((prevThreads) =>
+        prevThreads.map((t) =>
+          t.id === targetThreadId
+            ? { ...t, updatedAt: Date.now(), messages: [...t.messages, asstMsg] }
+            : t,
+        ),
+      );
+      setSwarmState((prev) =>
+        prev.active ? { ...prev, active: false, status: prev.failed > 0 ? "partial" : "completed" } : prev,
+      );
+      setCompanionState("SUCCESS");
+      setSpeechBubbleText("Swarm completed.");
+      setTimeout(() => setCompanionState("IDLE"), 2000);
+      return true;
+    } catch (err) {
+      if (activeTurnSeqRef.current !== myTurnSeq) return false;
+      setSwarmState((prev) =>
+        prev.active ? { ...prev, active: false, status: "failed" } : prev,
+      );
+      const errText = `Could not complete swarm run: ${String(err)}`;
+      setCompanionState("ERROR");
+      setSpeechBubbleText(errText);
+      const errMsg: ChatMessage = {
+        id: `err_${Date.now()}`,
+        role: "assistant",
+        content: errText,
+        timestamp: "Just now",
+      };
+      applyThreadsUpdate((prevThreads) =>
+        prevThreads.map((t) =>
+          t.id === targetThreadId
+            ? { ...t, updatedAt: Date.now(), messages: [...t.messages, errMsg] }
+            : t,
+        ),
+      );
+      return false;
+    } finally {
+      if (activeTurnSeqRef.current === myTurnSeq) {
+        activeTurnThreadIdRef.current = null;
+        resetStreamingText();
         setStreamingStatus("");
         setLoadingModel(null);
         setStreamingTraces([]);
@@ -1285,6 +1619,7 @@ export default function App() {
     if (!isGenerating) return;
     const targetCancelSid = activeTurnThreadIdRef.current || activeThreadIdRef.current || "desktop-client";
     turnCancelledRef.current = true;
+    cancelStreamingRaf();
     setIsGenerating(false);
     setLoadingModel(null);
     setCompanionState("IDLE");
@@ -1481,10 +1816,15 @@ export default function App() {
 
         {/* Dynamic Route Viewport (4 Calm Destinations) */}
         <main className="dashboard-viewport">
+          <SwarmProgressStrip
+            state={swarmState}
+            onDismiss={() => setSwarmState(dismissSwarmState())}
+          />
           {proactiveToast && (
             <div
               className="card-cockpit"
               style={{
+                flexShrink: 0,
                 margin: "10px 24px 0",
                 padding: "10px 14px",
                 display: "flex",
@@ -1527,10 +1867,12 @@ export default function App() {
             </div>
           )}
 
+          <div className="dashboard-route-slot">
           {activeRoute === "chat" && (
             <ConversationPage
               messages={messages}
               onSendMessage={handleSendMessage}
+              onRunDirectSwarm={handleRunDirectSwarm}
               isGenerating={isGenerating && streamingThreadId === activeThreadId}
               streamingText={streamingThreadId === activeThreadId ? streamingText : ""}
               streamingStatus={streamingThreadId === activeThreadId ? streamingStatus : ""}
@@ -1546,6 +1888,7 @@ export default function App() {
               onNewProjectThread={() => void handleNewProjectThread()}
               onChangeProjectFolder={(tid) => void handleChangeProjectFolder(tid)}
               onDeleteThread={handleDeleteThread}
+              onClearThread={() => void handleClearThread(activeThreadId)}
               selectedFamily={characterFamily}
               onSelectFamily={handleSelectFamily}
               activeRole={specialistRole}
@@ -1562,50 +1905,59 @@ export default function App() {
           )}
 
           {activeRoute === "knowledge" && (
-            <KnowledgePage
-              daemonConnected={daemonConnected}
-              sessionId={activeThreadId || "desktop-client"}
-              activeTab={knowledgeTab}
-              onSelectTab={setKnowledgeTab}
-              onAskAboutNote={(prompt) => {
-                setActiveRoute("chat");
-                void handleSendMessage(prompt);
-              }}
-            />
+            <Suspense fallback={null}>
+              <KnowledgePage
+                daemonConnected={daemonConnected}
+                sessionId={activeThreadId || "desktop-client"}
+                activeTab={knowledgeTab}
+                onSelectTab={setKnowledgeTab}
+                onAskAboutNote={(prompt) => {
+                  setActiveRoute("chat");
+                  void handleSendMessage(prompt);
+                }}
+              />
+            </Suspense>
           )}
 
           {activeRoute === "tasks" && (
-            <TasksProjectsPage
-              activeTab={tasksTab}
-              onSelectTab={setTasksTab}
-              workspaceFiles={workspaceFiles}
-              onSelectFile={(path) => {
-                setPendingFileInsert(path);
-                setActiveRoute("chat");
-              }}
-              onRunBuildCommand={(prompt) => {
-                handleSelectRole("architect");
-                setActiveRoute("chat");
-                void handleSendMessage(prompt, "architect", undefined, "project");
-              }}
-            />
+            <Suspense fallback={null}>
+              <TasksProjectsPage
+                activeTab={tasksTab}
+                onSelectTab={setTasksTab}
+                workspaceFiles={workspaceFiles}
+                onSelectFile={(path) => {
+                  setPendingFileInsert(path);
+                  setActiveRoute("chat");
+                }}
+                onRunBuildCommand={(prompt) => {
+                  handleSelectRole("architect");
+                  setActiveRoute("chat");
+                  void handleSendMessage(prompt, "architect", undefined, "project");
+                }}
+              />
+            </Suspense>
           )}
 
           {activeRoute === "automations" && (
             <IntegrationsPage daemonConnected={daemonConnected} initialTab="proactive" />
           )}
+          </div>
         </main>
 
         {/* Contextual Right Inspector (300px) */}
-        <ContextualInspector
-          activeRoute={activeRoute}
-          selectedFamily={characterFamily}
-          daemonConnected={daemonConnected}
-          userSid={userSid}
-          gatewayPolicy={gatewayPolicy}
-          isOpen={inspectorOpen}
-          onClose={() => setInspectorOpen(false)}
-        />
+        {inspectorOpen && (
+          <Suspense fallback={null}>
+            <ContextualInspector
+              activeRoute={activeRoute}
+              selectedFamily={characterFamily}
+              daemonConnected={daemonConnected}
+              userSid={userSid}
+              gatewayPolicy={gatewayPolicy}
+              isOpen={inspectorOpen}
+              onClose={() => setInspectorOpen(false)}
+            />
+          </Suspense>
+        )}
       </div>
 
       {/* Floating Companion Entity (Surface B - Web Preview Fallback) */}
@@ -1643,63 +1995,71 @@ export default function App() {
 
       {/* Security Action Clearance Terminal */}
       {approvalRequest && (
-        <SecurityClearanceModal
-          key={approvalRequest.id}
-          request={approvalRequest}
-          onApprove={handleApproveAction}
-          onDeny={handleDenyAction}
-        />
+        <Suspense fallback={null}>
+          <SecurityClearanceModal
+            key={approvalRequest.id}
+            request={approvalRequest}
+            onApprove={handleApproveAction}
+            onDeny={handleDenyAction}
+          />
+        </Suspense>
       )}
 
       {/* Guided First-Run Onboarding Pages */}
       {showOnboarding && (
-        <OnboardingFlow
-          initialState={onboardingState}
-          bootDiag={daemonBootDiag}
-          isTauri={typeof window !== "undefined" && "__TAURI_INTERNALS__" in window}
-          onRetryHealth={checkHealth}
-          canCancel={Boolean(onboardingState?.onboarding_completed)}
-          onCancel={() => setShowOnboarding(false)}
-          onCompleted={(updated) => {
-            setOnboardingState(updated);
-            setUserName(updated.user_name || "");
-            setGatewayPolicy(updated.gateway_policy || "local_only");
-            try { localStorage.setItem("caelus_onboarding_completed", "1"); } catch {}
-            if (updated.active_companion && ["satura", "luna", "orbita", "thena"].includes(updated.active_companion)) {
-              setCharacterFamily(updated.active_companion as CharacterFamily);
-            }
-            setShowOnboarding(false);
-            void checkHealth();
-          }}
-        />
+        <Suspense fallback={null}>
+          <OnboardingFlow
+            initialState={onboardingState}
+            bootDiag={daemonBootDiag}
+            isTauri={typeof window !== "undefined" && "__TAURI_INTERNALS__" in window}
+            onRetryHealth={() => checkHealth()}
+            canCancel={Boolean(onboardingState?.onboarding_completed)}
+            onCancel={() => setShowOnboarding(false)}
+            onCompleted={(updated) => {
+              setOnboardingState(updated);
+              setUserName(updated.user_name || "");
+              setGatewayPolicy(updated.gateway_policy || "local_only");
+              try { localStorage.setItem("caelus_onboarding_completed", "1"); } catch {}
+              if (updated.active_companion && ["satura", "luna", "orbita", "thena"].includes(updated.active_companion)) {
+                setCharacterFamily(updated.active_companion as CharacterFamily);
+              }
+              setShowOnboarding(false);
+              void checkHealth();
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Cybernetic Command Palette Modal (Ctrl+K) */}
-      <CommandPaletteModal
-        isOpen={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        onNavigate={(r) => setActiveRoute(r)}
-        onOpenSettings={(cat) => openSettings(cat || "general")}
-        onOpenGuide={() => setGuideOpen(true)}
-        onSelectFamily={handleSelectFamily}
-        onToggleInspector={() => setInspectorOpen(!inspectorOpen)}
-        onToggleSidebar={() => setSidebarCollapsed(!sidebarCollapsed)}
-        workspaceFiles={workspaceFiles}
-        onSelectFile={(filePath) => {
-          setPendingFileInsert(filePath);
-          setActiveRoute("chat");
-        }}
-        onSummonCompanion={async () => {
-          if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-            try {
-              const { invoke } = await import("@tauri-apps/api/core");
-              await invoke("toggle_companion");
-            } catch {}
-          } else {
-            setCompanionVisible(!companionVisible);
-          }
-        }}
-      />
+      {commandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPaletteModal
+            isOpen={commandPaletteOpen}
+            onClose={() => setCommandPaletteOpen(false)}
+            onNavigate={(r) => setActiveRoute(r)}
+            onOpenSettings={(cat) => openSettings(cat || "general")}
+            onOpenGuide={() => setGuideOpen(true)}
+            onSelectFamily={handleSelectFamily}
+            onToggleInspector={() => setInspectorOpen(!inspectorOpen)}
+            onToggleSidebar={() => setSidebarCollapsed(!sidebarCollapsed)}
+            workspaceFiles={workspaceFiles}
+            onSelectFile={(filePath) => {
+              setPendingFileInsert(filePath);
+              setActiveRoute("chat");
+            }}
+            onSummonCompanion={async () => {
+              if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+                try {
+                  const { invoke } = await import("@tauri-apps/api/core");
+                  await invoke("toggle_companion");
+                } catch {}
+              } else {
+                setCompanionVisible(!companionVisible);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Unified Searchable Settings Modal/Drawer (Ctrl+,) */}
       {settingsOpen && (
@@ -1730,45 +2090,47 @@ export default function App() {
               boxShadow: "0 24px 64px rgba(0, 0, 0, 0.65)",
             }}
           >
-            <SettingsPage
-              userSid={userSid}
-              selectedFamily={characterFamily}
-              onSelectFamily={handleSelectFamily}
-              companionOpacity={companionOpacity}
-              onChangeOpacity={setCompanionOpacity}
-              animationIntensity={animationIntensity}
-              onChangeIntensity={setAnimationIntensity}
-              theme={theme}
-              onChangeTheme={setTheme}
-              userName={userName}
-              onOpenOnboarding={() => {
-                setSettingsOpen(false);
-                setShowOnboarding(true);
-              }}
-              daemonConnected={daemonConnected}
-              gatewayPolicy={gatewayPolicy}
-              onUpdateGatewayPolicy={(p) => setGatewayPolicy(p)}
-              activeRole={specialistRole}
-              onSelectRole={handleSelectRole}
-              sessionId={activeThreadId || "desktop-client"}
-              mutexHeld={mutexHeld}
-              auditLocked={auditLocked}
-              shadowRules={shadowRules}
-              onRecheckHealth={checkHealth}
-              onWorkspaceChanged={() => void refreshWorkspaceFiles()}
-              initialCategory={settingsCategory}
-              onClose={() => setSettingsOpen(false)}
-              onRestored={async () => {
-                try {
-                  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-                    const { invoke } = await import("@tauri-apps/api/core");
-                    const res = await invoke<{ quarantine_mode?: boolean; quarantine_reason?: string }>("get_daemon_health");
-                    setQuarantineMode(Boolean(res.quarantine_mode));
-                    setQuarantineReason(res.quarantine_reason || "");
-                  }
-                } catch {}
-              }}
-            />
+            <Suspense fallback={null}>
+              <SettingsPage
+                userSid={userSid}
+                selectedFamily={characterFamily}
+                onSelectFamily={handleSelectFamily}
+                companionOpacity={companionOpacity}
+                onChangeOpacity={setCompanionOpacity}
+                animationIntensity={animationIntensity}
+                onChangeIntensity={setAnimationIntensity}
+                theme={theme}
+                onChangeTheme={setTheme}
+                userName={userName}
+                onOpenOnboarding={() => {
+                  setSettingsOpen(false);
+                  setShowOnboarding(true);
+                }}
+                daemonConnected={daemonConnected}
+                gatewayPolicy={gatewayPolicy}
+                onUpdateGatewayPolicy={(p) => setGatewayPolicy(p)}
+                activeRole={specialistRole}
+                onSelectRole={handleSelectRole}
+                sessionId={activeThreadId || "desktop-client"}
+                mutexHeld={mutexHeld}
+                auditLocked={auditLocked}
+                shadowRules={shadowRules}
+                onRecheckHealth={() => checkHealth()}
+                onWorkspaceChanged={() => void refreshWorkspaceFiles()}
+                initialCategory={settingsCategory}
+                onClose={() => setSettingsOpen(false)}
+                onRestored={async () => {
+                  try {
+                    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+                      const { invoke } = await import("@tauri-apps/api/core");
+                      const res = await invoke<{ quarantine_mode?: boolean; quarantine_reason?: string }>("get_daemon_health");
+                      setQuarantineMode(Boolean(res.quarantine_mode));
+                      setQuarantineReason(res.quarantine_reason || "");
+                    }
+                  } catch {}
+                }}
+              />
+            </Suspense>
           </div>
         </div>
       )}
@@ -1811,16 +2173,18 @@ export default function App() {
             >
               Close (Esc)
             </button>
-            <GuidePage
-              onNavigate={(r) => {
-                setGuideOpen(false);
-                setActiveRoute(r);
-              }}
-              onOpenSettings={(cat) => {
-                setGuideOpen(false);
-                openSettings(cat || "general");
-              }}
-            />
+            <Suspense fallback={null}>
+              <GuidePage
+                onNavigate={(r) => {
+                  setGuideOpen(false);
+                  setActiveRoute(r);
+                }}
+                onOpenSettings={(cat) => {
+                  setGuideOpen(false);
+                  openSettings(cat || "general");
+                }}
+              />
+            </Suspense>
           </div>
         </div>
       )}

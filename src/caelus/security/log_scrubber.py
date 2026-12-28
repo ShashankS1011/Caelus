@@ -36,14 +36,37 @@ SECRET_SCRUB_PATTERNS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
     # 5g. JSON Web Tokens (JWT)
     (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
-    # 6. Key-Value & JSON credential assignments in logs (quoted multi-word with escapes or unquoted, including prefixed keys & URL params)
+    # 6a. Key-Value & JSON credential assignments in logs (quoted multi-word with escapes or unquoted, including prefixed keys & URL params)
     (
         re.compile(
-            r"(?i)([A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|password|passwd|passphrase|auth|signature|sig|sas|key|code)[\"']?[ \t]*[:=][ \t]*)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s'\",;&}]+)"
+            r"(?i)([A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|password|passwd|passphrase|auth|signature|sig|sas|key|passcode|(?:auth|access|verification|backup|recovery|otp|totp|secret|invite|reset)[_-]?code)[\"']?[ \t]*[:=][ \t]*)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s'\",;&}]+)"
+        ),
+        r"\1'[REDACTED_SECRET]'",
+    ),
+    # 6b. Generic `code` key-value assignments: preserve plain short unquoted integers (e.g. HTTP/exit codes) while redacting strings/secrets
+    (
+        re.compile(
+            r"(?i)([A-Za-z0-9_.-]*code[\"']?[ \t]*[:=][ \t]*)(?!-?\d{1,5}(?:$|[\s,;&}\])]))(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s'\",;&}]+)"
         ),
         r"\1'[REDACTED_SECRET]'",
     ),
 ]
+
+_SAFE_NUMERIC_TOKEN_KEYS = frozenset({
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "max_prompt_tokens",
+    "cached_tokens",
+    "cache_creation_tokens",
+    "cache_creation_input_tokens",
+    "input_tokens",
+    "output_tokens",
+    "token_count",
+    "tokens",
+    "max_tokens",
+    "num_tokens",
+})
 
 
 def scrub_secrets_from_string(text: str) -> str:
@@ -64,7 +87,13 @@ def scrub_secrets_recursive(data: Any) -> Any:
         sanitized = {}
         for k, v in data.items():
             k_lower = str(k).lower()
-            if any(sec in k_lower for sec in ("key", "secret", "token", "password", "passwd", "passphrase", "auth", "credential", "sig", "sas")):
+            if (
+                k_lower in _SAFE_NUMERIC_TOKEN_KEYS
+                and isinstance(v, (int, float))
+                and not isinstance(v, bool)
+            ):
+                sanitized[k] = v
+            elif any(sec in k_lower for sec in ("key", "secret", "token", "password", "passwd", "passphrase", "auth", "credential", "sig", "sas")):
                 sanitized[k] = "[REDACTED_SECRET]"
             else:
                 sanitized[k] = scrub_secrets_recursive(v)

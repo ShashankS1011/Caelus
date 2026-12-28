@@ -449,6 +449,21 @@ export const IntegrationsPage: React.FC<IntegrationsPageProps> = ({
             <p style={{ fontSize: "12.5px", color: "var(--text-secondary)", marginTop: 0, marginBottom: "12px" }}>
               External MCP tool servers run inside a strict 512 MB Windows Job Object sandbox with no leaked environment secrets. Every tool call asks for permission by default.
             </p>
+            <div
+              role="note"
+              style={{
+                fontSize: "12px",
+                color: "var(--text-muted)",
+                background: "rgba(255, 255, 255, 0.03)",
+                border: "1px solid var(--border-subtle, rgba(255, 255, 255, 0.1))",
+                borderRadius: "8px",
+                padding: "8px 10px",
+                marginBottom: "12px",
+                lineHeight: 1.45,
+              }}
+            >
+              1-click npx MCP presets (Playwright, Filesystem, GitHub) are paused for v2.0.0 pending v2.0.1 transport rework. Manual MCP servers (python.exe, node.exe, etc.) can be connected directly below.
+            </div>
             <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginBottom: "14px" }}>
               <input
                 className="onboarding-input"
@@ -458,7 +473,7 @@ export const IntegrationsPage: React.FC<IntegrationsPageProps> = ({
               />
               <input
                 className="onboarding-input"
-                placeholder="Executable path (e.g. python.exe or npx.cmd)"
+                placeholder="Executable path (e.g. python.exe or node.exe)"
                 value={mcpCommand}
                 onChange={(e) => setMcpCommand(e.target.value)}
               />

@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 from caelus import __version__
 from caelus.config import CaelusConfig, MemoryConfig, ObsidianConfig
-from caelus.core.service import CaelusCoreService
+from caelus.core.service import CaelusCoreService, get_user_sid
 from caelus.gateway.router import ModelGateway, RoutingPolicy
 from caelus.ipc.client import NamedPipeClient, PipeConnectionError
 from caelus.ipc.protocol import (
@@ -87,7 +87,8 @@ def test_named_pipe_server_health_check_roundtrip(tmp_path: Path):
         memory=MemoryConfig(db_path=str(tmp_path / "data" / "memory.db")),
         obsidian=ObsidianConfig(enabled=False),
     )
-    core = CaelusCoreService(cfg=cfg, user_sid="test-sid-roundtrip", enforce_mutex=False)
+    test_sid = get_user_sid()
+    core = CaelusCoreService(cfg=cfg, user_sid=test_sid, enforce_mutex=False)
 
     server = NamedPipeServer(core_service=core, pipe_name=pipe_name)
     server.start()
@@ -96,7 +97,7 @@ def test_named_pipe_server_health_check_roundtrip(tmp_path: Path):
         with NamedPipeClient(pipe_name=pipe_name, timeout=2.0) as client:
             hc = client.health_check()
             assert isinstance(hc, dict)
-            assert hc["user_sid"] == "test-sid-roundtrip"
+            assert hc["user_sid"] == test_sid
             assert hc["version"] == __version__
     finally:
         server.stop()
@@ -132,7 +133,7 @@ def test_named_pipe_streaming_turn(tmp_path: Path):
 
     mock_gateway.stream_chat = fake_stream_chat
 
-    core = CaelusCoreService(cfg=cfg, gateway=mock_gateway, user_sid="test-sid-stream", enforce_mutex=False)
+    core = CaelusCoreService(cfg=cfg, gateway=mock_gateway, user_sid=get_user_sid(), enforce_mutex=False)
     asyncio.run(core.start())
 
     server = NamedPipeServer(core_service=core, pipe_name=pipe_name)
@@ -157,7 +158,8 @@ def test_concurrent_named_pipe_clients(tmp_path: Path):
         memory=MemoryConfig(db_path=str(tmp_path / "data" / "memory.db")),
         obsidian=ObsidianConfig(enabled=False),
     )
-    core = CaelusCoreService(cfg=cfg, user_sid="test-sid-concurrent", enforce_mutex=False)
+    test_sid = get_user_sid()
+    core = CaelusCoreService(cfg=cfg, user_sid=test_sid, enforce_mutex=False)
 
     server = NamedPipeServer(core_service=core, pipe_name=pipe_name)
     server.start()
@@ -182,6 +184,6 @@ def test_concurrent_named_pipe_clients(tmp_path: Path):
     try:
         assert len(errors) == 0, f"Concurrent client errors: {errors}"
         assert len(results) == 5
-        assert all(sid == "test-sid-concurrent" for sid in results)
+        assert all(sid == test_sid for sid in results)
     finally:
         server.stop()

@@ -15,6 +15,19 @@ import {
   ThenaCharacter,
 } from "../../characters/CelestialCharacters";
 import { IconSearch } from "../../ui/Icons";
+import {
+  FALLBACK_VOICE_PACKS,
+  TTS_PROVIDER_IDS,
+  TtsProviderId,
+  TtsProviderInfo,
+  VoicePackInfo,
+  VoicePackProgressPayload,
+  formatProviderOptionLabel,
+  formatSpeakTestStatus,
+  formatVoicePackProgress,
+  normalizeTtsProvider,
+  validateCosyVoiceConfig,
+} from "../../../utils/ttsProviderUi";
 
 export type SettingsCategory =
   | "general"
@@ -53,7 +66,7 @@ interface SettingsPageProps {
 }
 
 const CATEGORIES: Array<{ id: SettingsCategory; label: string; keywords: string }> = [
-  { id: "general", label: "General & Companion", keywords: "name theme companion opacity hotkey workspace vault" },
+  { id: "general", label: "General & Companion", keywords: "name theme companion opacity hotkey workspace vault voice tts piper cosyvoice whisper download pack install kokoro desktop instant control privacy" },
   { id: "models", label: "Models & Hardware", keywords: "ollama local cloud openrouter gemini vram gpu ram policy" },
   { id: "agents", label: "Agents & Permissions", keywords: "role scholar architect advisor companion subagent rbac" },
   { id: "mcp", label: "External Tools (MCP)", keywords: "mcp server stdio sandbox tools" },
@@ -114,6 +127,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [voiceOutputDev, setVoiceOutputDev] = useState<string>("");
   const [voiceId, setVoiceId] = useState<string>("af_heart");
   const [voiceSpeed, setVoiceSpeed] = useState<number>(1.0);
+  const [ttsProvider, setTtsProvider] = useState<TtsProviderId>("builtin");
+  const [ttsProvidersInfo, setTtsProvidersInfo] = useState<TtsProviderInfo[]>([]);
+  const [voicePacks, setVoicePacks] = useState<VoicePackInfo[]>(FALLBACK_VOICE_PACKS);
+  const [installingPackId, setInstallingPackId] = useState<string | null>(null);
+  const [voicePackProgress, setVoicePackProgress] = useState<VoicePackProgressPayload | null>(null);
+  const [voicePackStatus, setVoicePackStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [showAdvancedTts, setShowAdvancedTts] = useState<boolean>(false);
+  const [piperBinaryPath, setPiperBinaryPath] = useState<string>("piper");
+  const [piperModelPath, setPiperModelPath] = useState<string>("");
+  const [cosyvoiceHost, setCosyvoiceHost] = useState<string>("127.0.0.1");
+  const [cosyvoicePort, setCosyvoicePort] = useState<string>("50000");
   const [sttModelSize, setSttModelSize] = useState<string>("base");
   const [sttDevice, setSttDevice] = useState<string>("cpu");
   const [sttModelCached, setSttModelCached] = useState<boolean | null>(null);
@@ -172,10 +196,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         setTgRunning(Boolean(res?.running));
       } catch {}
       try {
-        const [devs, vRes, vCfg] = await Promise.all([
+        const [devs, vRes, vCfg, ttsProvRes, voicePacksRes] = await Promise.all([
           invoke<{ input_devices?: Array<{ index: number; name: string }>; output_devices?: Array<{ index: number; name: string }> }>("list_audio_devices"),
           invoke<{ kokoro_voices?: Array<{ id: string; name: string; engine: string }>; sapi5_voices?: Array<{ id: string; name: string; engine: string }> }>("list_voices"),
-          invoke<{ input_device?: number | null; output_device?: number | null; tts_voice?: string; tts_speed?: number; companion_voices?: Record<string, string>; stt_model_size?: string; stt_device?: string; stt_model_cached?: boolean; stt_model_sizes?: string[]; cuda_available?: boolean }>("get_voice_settings"),
+          invoke<{ input_device?: number | null; output_device?: number | null; tts_voice?: string; tts_speed?: number; tts_provider?: string; piper_binary_path?: string; piper_model_path?: string; cosyvoice_host?: string; cosyvoice_port?: number; companion_voices?: Record<string, string>; stt_model_size?: string; stt_device?: string; stt_model_cached?: boolean; stt_model_sizes?: string[]; cuda_available?: boolean }>("get_voice_settings"),
+          invoke<{ providers?: TtsProviderInfo[]; active_provider?: string }>("list_tts_providers").catch(() => null),
+          invoke<{ packs?: VoicePackInfo[]; active_provider?: string }>("list_voice_packs").catch(() => null),
         ]);
         setAudioInputs(devs?.input_devices || []);
         setAudioOutputs(devs?.output_devices || []);
@@ -184,6 +210,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         if (vCfg?.output_device !== undefined && vCfg?.output_device !== null) setVoiceOutputDev(String(vCfg.output_device));
         if (vCfg?.tts_voice) setVoiceId(vCfg.tts_voice);
         if (typeof vCfg?.tts_speed === "number") setVoiceSpeed(vCfg.tts_speed);
+        if (vCfg?.tts_provider) setTtsProvider(normalizeTtsProvider(vCfg.tts_provider));
+        if (typeof vCfg?.piper_binary_path === "string" && vCfg.piper_binary_path) setPiperBinaryPath(vCfg.piper_binary_path);
+        if (typeof vCfg?.piper_model_path === "string") setPiperModelPath(vCfg.piper_model_path);
+        if (typeof vCfg?.cosyvoice_host === "string" && vCfg.cosyvoice_host) setCosyvoiceHost(vCfg.cosyvoice_host);
+        if (typeof vCfg?.cosyvoice_port === "number" && Number.isFinite(vCfg.cosyvoice_port)) setCosyvoicePort(String(vCfg.cosyvoice_port));
+        if (Array.isArray(ttsProvRes?.providers)) setTtsProvidersInfo(ttsProvRes.providers);
+        if (Array.isArray(voicePacksRes?.packs) && voicePacksRes.packs.length > 0) setVoicePacks(voicePacksRes.packs);
         if (vCfg?.companion_voices) setCompanionVoices((prev) => ({ ...prev, ...vCfg.companion_voices }));
         if (vCfg?.stt_model_size) setSttModelSize(vCfg.stt_model_size);
         if (vCfg?.stt_device) setSttDevice(vCfg.stt_device);
@@ -196,12 +229,110 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     });
   }, [daemonConnected]);
 
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window) || !daemonConnected) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    import("@tauri-apps/api/event").then(({ listen }) => {
+      listen<VoicePackProgressPayload>("caelus://voice-pack-progress", (ev) => {
+        if (cancelled || !ev.payload) return;
+        setVoicePackProgress(ev.payload);
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [daemonConnected]);
+
+  const refreshTtsProviders = async () => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const [res, vpRes] = await Promise.all([
+        invoke<{ providers?: TtsProviderInfo[]; active_provider?: string }>("list_tts_providers").catch(() => null),
+        invoke<{ packs?: VoicePackInfo[]; active_provider?: string }>("list_voice_packs").catch(() => null),
+      ]);
+      if (Array.isArray(res?.providers)) {
+        setTtsProvidersInfo(res.providers);
+      }
+      if (Array.isArray(vpRes?.packs) && vpRes.packs.length > 0) {
+        setVoicePacks(vpRes.packs);
+      }
+    } catch {}
+  };
+
+  const handleInstallVoicePack = async (packId: string) => {
+    if (installingPackId) return;
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    setInstallingPackId(packId);
+    setVoiceStatus("");
+    setVoicePackStatus(null);
+    setVoicePackProgress({ pack_id: packId, status: "downloading", percent: 0 });
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const res = await invoke<{
+        packs?: VoicePackInfo[];
+        providers?: TtsProviderInfo[];
+        voice_settings?: {
+          tts_provider?: string;
+          piper_binary_path?: string;
+          piper_model_path?: string;
+        };
+      }>("install_voice_pack", { packId, activate: true });
+      if (Array.isArray(res?.packs) && res.packs.length > 0) {
+        setVoicePacks(res.packs);
+      }
+      if (Array.isArray(res?.providers)) {
+        setTtsProvidersInfo(res.providers);
+      }
+      if (res?.voice_settings?.tts_provider) {
+        setTtsProvider(normalizeTtsProvider(res.voice_settings.tts_provider));
+      }
+      if (typeof res?.voice_settings?.piper_binary_path === "string" && res.voice_settings.piper_binary_path) {
+        setPiperBinaryPath(res.voice_settings.piper_binary_path);
+      }
+      if (typeof res?.voice_settings?.piper_model_path === "string") {
+        setPiperModelPath(res.voice_settings.piper_model_path);
+      }
+      try {
+        const vRes = await invoke<{
+          kokoro_voices?: Array<{ id: string; name: string; engine: string }>;
+          sapi5_voices?: Array<{ id: string; name: string; engine: string }>;
+        }>("list_voices");
+        setAvailableVoices([...(vRes?.kokoro_voices || []), ...(vRes?.sapi5_voices || [])]);
+      } catch {}
+      setVoiceStatus("Voice pack installed and activated.");
+      setVoicePackStatus({ ok: true, msg: "Voice pack installed and activated." });
+    } catch (err) {
+      const msg = `Voice pack install failed: ${String(err)}`;
+      setVoiceStatus(msg);
+      setVoicePackStatus({ ok: false, msg });
+    } finally {
+      setInstallingPackId(null);
+      setVoicePackProgress(null);
+    }
+  };
+
   const saveVoiceUpdates = async (updates: Record<string, unknown>) => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const res = await invoke<{ stt_model_cached?: boolean }>("update_voice_settings", { updates });
+      const res = await invoke<{ stt_model_cached?: boolean; tts_provider?: string }>("update_voice_settings", { updates });
       if (typeof res?.stt_model_cached === "boolean") setSttModelCached(res.stt_model_cached);
+      if (res?.tts_provider) setTtsProvider(normalizeTtsProvider(res.tts_provider));
+      if (
+        "tts_provider" in updates ||
+        "piper_binary_path" in updates ||
+        "piper_model_path" in updates ||
+        "cosyvoice_host" in updates ||
+        "cosyvoice_port" in updates
+      ) {
+        await refreshTtsProviders();
+      }
       setVoiceStatus("Voice settings saved.");
     } catch (err) {
       setVoiceStatus(`Failed to save voice settings: ${String(err)}`);
@@ -270,12 +401,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setVoiceStatus("");
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const res = await invoke<{ duration_ms?: number }>("speak_test", {
+      const res = await invoke<{
+        duration_ms?: number;
+        provider_used?: string;
+        fallback_used?: boolean;
+        detail?: string;
+      }>("speak_test", {
         voice: voiceId,
         speed: voiceSpeed,
         outputDevice: voiceOutputDev ? Number(voiceOutputDev) : null,
       });
-      setVoiceStatus(`Test voice played (${Math.round(res?.duration_ms || 0)} ms).`);
+      setVoiceStatus(formatSpeakTestStatus(res));
     } catch (err) {
       setVoiceStatus(`Test voice error: ${String(err)}`);
     } finally {
@@ -663,6 +799,265 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     ))}
                   </select>
                 </div>
+
+                <div className="setting-control-row">
+                  <div className="control-label-box">
+                    <span className="control-name">TTS provider</span>
+                    <span className="control-sub">Built-in Kokoro/SAPI5, optional local Piper CLI, or loopback CosyVoice</span>
+                  </div>
+                  <select
+                    aria-label="TTS provider"
+                    className="hotkey-display"
+                    value={ttsProvider}
+                    onChange={(e) => {
+                      const next = normalizeTtsProvider(e.target.value);
+                      setTtsProvider(next);
+                      void saveVoiceUpdates({ tts_provider: next });
+                    }}
+                  >
+                    {TTS_PROVIDER_IDS.map((id) => (
+                      <option key={id} value={id}>
+                        {formatProviderOptionLabel(id, ttsProvidersInfo)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div style={{ display: "grid", gap: "8px", padding: "8px 0" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
+                    <span className="control-name" style={{ fontSize: "12px" }}>Voice packs (1-click install)</span>
+                    <button
+                      type="button"
+                      className="caelus-chip"
+                      aria-expanded={showAdvancedTts}
+                      onClick={() => setShowAdvancedTts((prev) => !prev)}
+                    >
+                      {showAdvancedTts ? "Hide advanced paths" : "Advanced paths"}
+                    </button>
+                  </div>
+                  {voicePacks
+                    .filter((p) => p.downloadable)
+                    .map((pack) => {
+                      const isInstalling = installingPackId === pack.id;
+                      const sizeLabel = `~${pack.size_mb} MB`;
+                      return (
+                        <div
+                          key={pack.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: "12px",
+                            padding: "8px 10px",
+                            borderRadius: "8px",
+                            border: "1px solid var(--border-subtle, rgba(148, 163, 184, 0.2))",
+                            background: "rgba(15, 23, 42, 0.35)",
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: "1 1 220px" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                              <span style={{ fontSize: "13px", fontWeight: 600 }}>{pack.name}</span>
+                              <span className="font-mono" style={{ fontSize: "11px", opacity: 0.78 }}>{sizeLabel}</span>
+                              {pack.recommended && (
+                                <span className="status-badge operational" style={{ fontSize: "10px", padding: "1px 6px" }}>
+                                  Recommended
+                                </span>
+                              )}
+                            </div>
+                            <div className="control-sub" style={{ fontSize: "11px", marginTop: "2px" }}>
+                              {pack.description}
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
+                            {pack.installed ? (
+                              <>
+                                <span className="status-badge operational">
+                                  {pack.active ? "Active" : "Installed"}
+                                </span>
+                                {!pack.active && (
+                                  <button
+                                    type="button"
+                                    className="caelus-chip"
+                                    onClick={() => {
+                                      const next = normalizeTtsProvider(pack.provider);
+                                      setTtsProvider(next);
+                                      void saveVoiceUpdates({ tts_provider: next });
+                                    }}
+                                  >
+                                    Use
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="caelus-chip"
+                                disabled={installingPackId !== null}
+                                onClick={() => void handleInstallVoicePack(pack.id)}
+                              >
+                                {isInstalling ? "Installing..." : `Download (${sizeLabel})`}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  {installingPackId && voicePackProgress && (
+                    <div style={{ display: "grid", gap: "4px" }}>
+                      <div className="font-mono" style={{ fontSize: "11px", color: "#22d3ee" }}>
+                        {formatVoicePackProgress(voicePackProgress)}
+                      </div>
+                      {typeof voicePackProgress.percent === "number" && (
+                        <div
+                          style={{
+                            height: "4px",
+                            borderRadius: "999px",
+                            background: "rgba(148, 163, 184, 0.2)",
+                            overflow: "hidden",
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: `${Math.max(0, Math.min(100, voicePackProgress.percent))}%`,
+                              height: "100%",
+                              background: "#22d3ee",
+                              transition: "width 150ms linear",
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {voicePackStatus && (
+                    <div
+                      role="status"
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "8px",
+                        fontSize: "12px",
+                        padding: "6px 10px",
+                        borderRadius: "6px",
+                        color: voicePackStatus.ok ? "#2dd4bf" : "#fb7185",
+                        background: voicePackStatus.ok
+                          ? "rgba(45, 212, 191, 0.1)"
+                          : "rgba(251, 113, 133, 0.1)",
+                        border: `1px solid ${voicePackStatus.ok ? "rgba(45, 212, 191, 0.28)" : "rgba(251, 113, 133, 0.28)"}`,
+                      }}
+                    >
+                      <span>{voicePackStatus.msg}</span>
+                      <button
+                        type="button"
+                        aria-label="Dismiss voice pack status"
+                        onClick={() => setVoicePackStatus(null)}
+                        style={{
+                          background: "transparent",
+                          border: "none",
+                          color: "inherit",
+                          cursor: "pointer",
+                          fontSize: "14px",
+                          lineHeight: 1,
+                          padding: "0 2px",
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  )}
+                  {voicePacks.some(
+                    (p) => p.id === "kokoro_neural" && p.installed && p.package_installed === false,
+                  ) && (
+                    <div className="text-amber" style={{ fontSize: "12px", opacity: 0.85, padding: "2px" }}>
+                      Kokoro model files are downloaded, but the kokoro-onnx Python package is not installed yet; playback will fall back to Windows SAPI5.
+                    </div>
+                  )}
+                </div>
+                {showAdvancedTts && (
+                  <div className="setting-control-row" style={{ gap: "8px", flexWrap: "wrap" }}>
+                    <input
+                      type="text"
+                      aria-label="Piper binary path"
+                      className="hotkey-display"
+                      placeholder="piper"
+                      value={piperBinaryPath}
+                      onChange={(e) => setPiperBinaryPath(e.target.value)}
+                      style={{ minWidth: "150px", flex: "1 1 150px" }}
+                    />
+                    <input
+                      type="text"
+                      aria-label="Piper model path"
+                      className="hotkey-display"
+                      placeholder="Path to Piper .onnx model"
+                      value={piperModelPath}
+                      onChange={(e) => setPiperModelPath(e.target.value)}
+                      style={{ minWidth: "220px", flex: "2 1 220px" }}
+                    />
+                    <button
+                      type="button"
+                      className="caelus-chip"
+                      onClick={() =>
+                        void saveVoiceUpdates({
+                          piper_binary_path: piperBinaryPath.trim() || "piper",
+                          piper_model_path: piperModelPath.trim(),
+                        })
+                      }
+                    >
+                      Save Piper Config
+                    </button>
+                  </div>
+                )}
+                {ttsProvider === "cosyvoice" && (
+                  <div className="setting-control-row" style={{ gap: "8px", flexWrap: "wrap" }}>
+                    <input
+                      type="text"
+                      aria-label="CosyVoice host"
+                      className="hotkey-display"
+                      placeholder="127.0.0.1"
+                      value={cosyvoiceHost}
+                      onChange={(e) => setCosyvoiceHost(e.target.value)}
+                      style={{ minWidth: "150px", flex: "2 1 150px" }}
+                    />
+                    <input
+                      type="text"
+                      aria-label="CosyVoice port"
+                      className="hotkey-display"
+                      placeholder="50000"
+                      value={cosyvoicePort}
+                      onChange={(e) => setCosyvoicePort(e.target.value)}
+                      style={{ width: "100px" }}
+                    />
+                    <button
+                      type="button"
+                      className="caelus-chip"
+                      onClick={() => {
+                        const check = validateCosyVoiceConfig(cosyvoiceHost, cosyvoicePort);
+                        if (!check.ok) {
+                          setVoiceStatus(check.error);
+                          return;
+                        }
+                        setCosyvoiceHost(check.host);
+                        setCosyvoicePort(String(check.port));
+                        void saveVoiceUpdates({
+                          cosyvoice_host: check.host,
+                          cosyvoice_port: check.port,
+                        });
+                      }}
+                    >
+                      Save CosyVoice Config
+                    </button>
+                  </div>
+                )}
+                {ttsProvider !== "builtin" &&
+                  ttsProvidersInfo.some(
+                    (p) => p.name.trim().toLowerCase() === ttsProvider && p.available === false,
+                  ) && (
+                    <div className="text-amber" style={{ fontSize: "12px", opacity: 0.85, padding: "4px 2px" }}>
+                      {ttsProvider === "piper"
+                        ? "Piper is not configured or its binary/model was not found; playback will fall back to Built-in until configured."
+                        : "CosyVoice server is offline; playback will fall back to Built-in until it is running locally."}
+                    </div>
+                  )}
 
                 <div className="setting-control-row">
                   <div className="control-label-box">

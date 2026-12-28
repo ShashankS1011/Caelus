@@ -1,7 +1,8 @@
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useMemo, useCallback } from "react";
 import { IconCheck } from "../../ui/Icons";
 import { MarkdownText } from "../../common/MarkdownText";
 import { searchFilesTimeSliced } from "../../../utils/fileIndex";
+import { isClearCommand, parseSwarmInput, type SwarmTaskPayload } from "../../../utils/swarmCommand";
 import type { SpecialistRoleId } from "./AgentsPage";
 import {
   CharacterFamily,
@@ -69,6 +70,12 @@ interface ConversationPageProps {
     roleOverride?: SpecialistRoleId,
     imageDataUrl?: string,
     chatModeOverride?: "chat" | "project",
+    displayText?: string,
+  ) => Promise<void | boolean>;
+  onRunDirectSwarm?: (
+    tasks: SwarmTaskPayload[],
+    maxConcurrency: number,
+    displayPrompt: string,
   ) => Promise<void | boolean>;
   isGenerating: boolean;
   streamingText?: string;
@@ -86,6 +93,7 @@ interface ConversationPageProps {
   onNewProjectThread?: () => void;
   onChangeProjectFolder?: (threadId: string) => void;
   onDeleteThread: (threadId: string) => void;
+  onClearThread?: () => Promise<void> | void;
   selectedFamily: CharacterFamily;
   onSelectFamily: (family: CharacterFamily) => void;
   activeRole?: SpecialistRoleId;
@@ -120,9 +128,266 @@ const STARTER_PROMPTS = [
   "Summarize my recent notes and priorities",
 ];
 
+const getCompanionLabel = (family: CharacterFamily) =>
+  COMPANION_OPTIONS.find((c) => c.id === family)?.label ||
+  (family || "satura").charAt(0).toUpperCase() + (family || "satura").slice(1);
+
+interface MessageRowProps {
+  msg: ChatMessage;
+  prevCompanion?: CharacterFamily;
+  activeLabel: string;
+  isCopied: boolean;
+  onCopy: (id: string, text: string) => void;
+}
+
+const MessageRow: React.FC<MessageRowProps> = React.memo(
+  ({ msg, prevCompanion, activeLabel, isCopied, onCopy }) => {
+    const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
+    const isUser = msg.role === "user";
+    const switchedCompanion =
+      !isUser && msg.companion && prevCompanion && prevCompanion !== msg.companion
+        ? msg.companion
+        : undefined;
+
+    return (
+      <React.Fragment>
+        {switchedCompanion && (
+          <div
+            role="separator"
+            aria-label={`Switched to ${getCompanionLabel(switchedCompanion)}`}
+            style={{ display: "flex", alignItems: "center", gap: "10px", fontSize: "11px", color: "var(--text-muted)" }}
+          >
+            <span style={{ flex: 1, height: "1px", background: "var(--border-subtle)" }} />
+            <span className="font-mono">Switched to {getCompanionLabel(switchedCompanion)}</span>
+            <span style={{ flex: 1, height: "1px", background: "var(--border-subtle)" }} />
+          </div>
+        )}
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: isUser ? "flex-end" : "flex-start",
+            gap: "4px",
+          }}
+        >
+          <div
+            style={{
+              maxWidth: isUser ? "78%" : "92%",
+              padding: isUser ? "11px 16px" : "4px 0",
+              borderRadius: isUser ? "16px 16px 4px 16px" : "0",
+              background: isUser ? "var(--bg-card-hover)" : "transparent",
+              border: isUser ? "1px solid var(--border-subtle)" : "none",
+              color: "var(--text-primary)",
+              fontSize: "14.5px",
+              lineHeight: 1.65,
+              whiteSpace: "pre-wrap",
+            }}
+          >
+            {!isUser && (
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "6px", fontSize: "11.5px", opacity: 0.65 }}>
+                <span style={{ fontWeight: 600 }}>
+                  {msg.companion ? getCompanionLabel(msg.companion) : activeLabel}
+                </span>
+                <button
+                  type="button"
+                  aria-label={isCopied ? "Copied" : "Copy message"}
+                  onClick={() => onCopy(msg.id, msg.content)}
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    color: "inherit",
+                    cursor: "pointer",
+                    fontSize: "11px",
+                    padding: 0,
+                  }}
+                >
+                  {isCopied ? <IconCheck size={12} /> : "Copy"}
+                </button>
+              </div>
+            )}
+            {isUser ? (
+              <div>{msg.content}</div>
+            ) : (
+              <MarkdownText content={msg.content} />
+            )}
+            {(() => {
+              if (!msg.citations || msg.citations.length === 0) return null;
+              if (msg.isInterrupted) return null;
+              if (msg.traces && msg.traces.length > 0 && msg.traces.every((tr) => tr.status === "failed")) {
+                return null;
+              }
+              const seen = new Set<string>();
+              const visibleCitations = msg.citations.filter((cite) => {
+                if (
+                  !cite.source_url &&
+                  (cite.category === "conversation_history" || cite.category === "chat_history")
+                ) {
+                  return false;
+                }
+                const key = `${cite.trust_tier || "local_verified"}|${cite.source_url || cite.category || ""}`;
+                if (seen.has(key)) return false;
+                seen.add(key);
+                return true;
+              });
+              if (visibleCitations.length === 0) return null;
+              return (
+                <div style={{ marginTop: "8px", display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                  {visibleCitations.map((cite, cIdx) => {
+                    const tier = cite.trust_tier || "local_verified";
+                    const tierColor =
+                      tier === "local_verified"
+                        ? "#2dd4bf"
+                        : tier === "web_cited"
+                          ? "#60a5fa"
+                          : "#f59e0b";
+                    return (
+                      <span
+                        key={`${msg.id}_cite_${cIdx}`}
+                        className="font-mono"
+                        style={{
+                          display: "inline-block",
+                          maxWidth: "340px",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          verticalAlign: "bottom",
+                          fontSize: "10px",
+                          padding: "2px 7px",
+                          borderRadius: "4px",
+                          border: `1px solid ${tierColor}55`,
+                          background: "rgba(15, 23, 42, 0.55)",
+                          color: tierColor,
+                        }}
+                        title={cite.source_url || cite.category || tier}
+                      >
+                        {tier}
+                        {cite.source_url ? ` · ${cite.source_url}` : cite.category ? ` · ${cite.category}` : ""}
+                      </span>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+            {msg.traces && msg.traces.length > 0 && (
+              <div style={{ marginTop: "10px", display: "flex", flexDirection: "column", gap: "6px" }}>
+                {msg.traces.map((tr, tIdx) => {
+                  const traceKey = `${msg.id}_tr_${tIdx}`;
+                  const isOpen = !!expandedTraces[traceKey];
+                  const isFailed = tr.status === "failed";
+                  return (
+                    <div
+                      key={traceKey}
+                      style={{
+                        border: `1px solid ${isFailed ? "rgba(244, 63, 94, 0.35)" : "rgba(45, 212, 191, 0.25)"}`,
+                        borderRadius: "8px",
+                        background: "rgba(3, 14, 20, 0.45)",
+                        fontSize: "12px",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={isOpen}
+                        onClick={() => setExpandedTraces((prev) => ({ ...prev, [traceKey]: !isOpen }))}
+                        style={{
+                          width: "100%",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: "8px",
+                          padding: "6px 10px",
+                          background: "transparent",
+                          border: "none",
+                          color: "inherit",
+                          cursor: "pointer",
+                          fontFamily: "var(--font-mono)",
+                          fontSize: "11px",
+                        }}
+                      >
+                        <span>
+                          {isOpen ? "▾" : "▸"} {tr.toolName}
+                        </span>
+                        <span style={{ opacity: 0.75 }}>
+                          {tr.isCached ? "cached · " : ""}
+                          {tr.durationMs != null ? `${Math.round(tr.durationMs)}ms · ` : ""}
+                          <span style={{ color: isFailed ? "#fb7185" : "#2dd4bf" }}>{tr.status}</span>
+                        </span>
+                      </button>
+                      {isOpen && tr.summary && (
+                        <pre
+                          style={{
+                            margin: 0,
+                            padding: "6px 10px 8px",
+                            borderTop: "1px solid rgba(255,255,255,0.06)",
+                            fontFamily: "var(--font-mono)",
+                            fontSize: "11px",
+                            whiteSpace: "pre-wrap",
+                            wordBreak: "break-word",
+                            maxHeight: "160px",
+                            overflowY: "auto",
+                            opacity: 0.85,
+                          }}
+                        >
+                          {tr.summary}
+                        </pre>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {msg.failoverProvider && (
+              <div style={{ marginTop: "6px" }}>
+                <span
+                  className="font-mono"
+                  style={{
+                    fontSize: "10px",
+                    padding: "2px 7px",
+                    borderRadius: "4px",
+                    background: "rgba(245, 158, 11, 0.16)",
+                    border: "1px solid rgba(245, 158, 11, 0.45)",
+                    color: "#fbbf24",
+                  }}
+                >
+                  CLOUD ({msg.failoverProvider})
+                </span>
+              </div>
+            )}
+            {msg.notices && msg.notices.length > 0 && (
+              <div style={{ marginTop: "6px", display: "flex", flexDirection: "column", gap: "4px" }}>
+                {msg.notices.map((note) => (
+                  <div
+                    key={note}
+                    role="note"
+                    style={{
+                      fontSize: "11px",
+                      lineHeight: 1.4,
+                      padding: "4px 8px",
+                      borderRadius: "4px",
+                      background: "var(--status-amber-glow)",
+                      borderLeft: "2px solid var(--status-amber)",
+                      color: "var(--status-amber)",
+                    }}
+                  >
+                    {note}
+                  </div>
+                ))}
+              </div>
+            )}
+            {msg.isInterrupted && (
+              <div style={{ fontSize: "11px", opacity: 0.55, marginTop: "6px" }}>Stopped</div>
+            )}
+          </div>
+        </div>
+      </React.Fragment>
+    );
+  },
+);
+MessageRow.displayName = "MessageRow";
+
 export const ConversationPage: React.FC<ConversationPageProps> = ({
   messages,
   onSendMessage,
+  onRunDirectSwarm,
   isGenerating,
   streamingText = "",
   streamingStatus = "",
@@ -137,6 +402,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
   onNewProjectThread,
   onChangeProjectFolder,
   onDeleteThread,
+  onClearThread,
   selectedFamily,
   onSelectFamily,
   activeRole = "companion",
@@ -166,14 +432,19 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
   } | null>(null);
 
   useEffect(() => {
-    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-      import("@tauri-apps/api/core").then(async ({ invoke }) => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let cancelled = false;
+    import("@tauri-apps/api/core")
+      .then(async ({ invoke }) => {
         try {
           const mod = await invoke<string>("get_local_model");
-          if (mod) setActiveModelName(mod);
+          if (!cancelled && mod) setActiveModelName(mod);
         } catch {}
-      });
-    }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [daemonConnected]);
 
   useEffect(() => {
@@ -195,7 +466,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
           setVoiceTranscript(transcript);
           if (!autoSent) {
             setInputText((prev) => (prev.trim() ? `${prev.trim()} ${transcript}` : transcript));
-            setTimeout(() => textareaRef.current?.focus(), 20);
+            scheduleFocus(20);
           }
         }
       ).then((fn) => {
@@ -211,7 +482,11 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
           if (st === "listening") {
             setVoiceState("listening");
             setVoiceError("");
-            if (typeof p.level === "number") setVoiceLevel(Math.max(0, Math.min(1, p.level)));
+            setVoiceLevel(
+              typeof p.level === "number" && Number.isFinite(p.level)
+                ? Math.max(0, Math.min(1, p.level))
+                : 0,
+            );
           } else if (st === "transcribing") {
             setVoiceState("transcribing");
             setPttActive(false);
@@ -268,17 +543,51 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
     return "Good evening";
   };
   const [inputText, setInputText] = useState("");
+  const [swarmMode, setSwarmMode] = useState(false);
+  const [swarmNotice, setSwarmNotice] = useState("");
   const [loadingElapsed, setLoadingElapsed] = useState(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [cursorPos, setCursorPos] = useState<number>(0);
   const endRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const focusTimerRef = useRef<number | null>(null);
+
+  const scheduleFocus = useCallback((delayMs: number) => {
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
+    }
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = null;
+      textareaRef.current?.focus();
+    }, delayMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const activeThreadObj = threads.find((t) => t.id === activeThreadId);
   const isProjectMode = activeThreadObj?.mode === "project";
+  useEffect(() => {
+    if (!isProjectMode && swarmMode) {
+      setSwarmMode(false);
+    }
+    if (isProjectMode && swarmNotice.includes("only available in Project Chat")) {
+      setSwarmNotice("");
+    }
+  }, [isProjectMode, swarmMode, swarmNotice]);
   const activeWorkspaceRoot = activeThreadObj?.workspaceRoot || "";
   const activeFolderName = activeWorkspaceRoot
     ? activeWorkspaceRoot.split(/[\\/]/).filter(Boolean).pop() || activeWorkspaceRoot
@@ -295,9 +604,9 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
         return `${prev}${sep}@${pendingFileInsert} `;
       });
       onConsumePendingFileInsert?.();
-      setTimeout(() => textareaRef.current?.focus(), 20);
+      scheduleFocus(20);
     }
-  }, [pendingFileInsert, onConsumePendingFileInsert]);
+  }, [pendingFileInsert, onConsumePendingFileInsert, scheduleFocus]);
 
   useEffect(() => {
     setMentionFiles([]);
@@ -322,7 +631,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
     setInputText(next);
     setCursorPos(replaceStart + filePath.length + 2);
     setMentionFiles([]);
-    setTimeout(() => textareaRef.current?.focus(), 0);
+    scheduleFocus(0);
   };
 
   const isModelLoading = isGenerating && !streamingText && loadingModel !== null;
@@ -390,13 +699,59 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
     if (e) e.preventDefault();
     if (!inputText.trim() || isGenerating) return;
     const text = inputText.trim();
+    if (isClearCommand(text)) {
+      setInputText("");
+      setSwarmNotice("");
+      setSwarmMode(false);
+      setScreenContext(null);
+      setScreenError("");
+      await onClearThread?.();
+      return;
+    }
+    const parsed = parseSwarmInput(text, isProjectMode && swarmMode);
+
+    if (!isProjectMode && parsed.kind !== "normal") {
+      setSwarmNotice("Swarm is only available in Project Chat. Open or switch to a project thread first.");
+      return;
+    }
+
+    if (parsed.kind === "empty") {
+      setSwarmNotice("Usage: /swarm <goal> or /swarm task 1 | task 2");
+      return;
+    }
+
+    if (parsed.kind === "direct") {
+      setSwarmNotice("");
+      setInputText("");
+      setSwarmMode(false);
+      if (onRunDirectSwarm) {
+        await onRunDirectSwarm(parsed.tasks, parsed.maxConcurrency, parsed.displayPrompt);
+      } else {
+        setSwarmNotice("Swarm execution is unavailable in this view.");
+      }
+      return;
+    }
+
+    setSwarmNotice("");
     const capturedScreen = screenContext;
+    const isAgentSwarm = parsed.kind === "agent";
+    const outgoingText = isAgentSwarm ? parsed.prompt : text;
+    const displayText = isAgentSwarm ? parsed.displayPrompt : undefined;
     const payload = capturedScreen
-      ? `${text}\n\n[Screen Context: ${capturedScreen.summary}]`
-      : text;
+      ? `${outgoingText}\n\n[Screen Context: ${capturedScreen.summary}]`
+      : outgoingText;
     setInputText("");
+    if (isAgentSwarm) {
+      setSwarmMode(false);
+    }
     try {
-      const ok = await onSendMessage(payload, undefined, capturedScreen?.image_data_url);
+      const ok = await onSendMessage(
+        payload,
+        undefined,
+        capturedScreen?.image_data_url,
+        isAgentSwarm ? "project" : undefined,
+        displayText,
+      );
       if (ok !== false) {
         setScreenContext(null);
         setScreenError("");
@@ -448,17 +803,39 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
     }
   };
 
-  const handleCopy = (id: string, text: string) => {
+  const handleCopy = useCallback((id: string, text: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1500);
-  };
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedId(null);
+    }, 1500);
+  }, []);
 
   const activeMeta = COMPANION_OPTIONS.find((c) => c.id === selectedFamily) || COMPANION_OPTIONS[0];
-  const companionLabel = (family: CharacterFamily) =>
-    COMPANION_OPTIONS.find((c) => c.id === family)?.label || family.charAt(0).toUpperCase() + family.slice(1);
-  const lastAssistantCompanion = [...messages].reverse().find((m) => m.role === "assistant" && m.companion)?.companion;
-  const hasUserMessages = messages.some((m) => m.role === "user");
+  const { prevCompanions, lastAssistantCompanion, hasUserMessages } = useMemo(() => {
+    const prev: Array<CharacterFamily | undefined> = new Array(messages.length);
+    let lastAssistant: CharacterFamily | undefined;
+    let hasUser = false;
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i];
+      if (m.role === "user") {
+        hasUser = true;
+        prev[i] = undefined;
+      } else {
+        prev[i] = lastAssistant;
+        if (m.companion) lastAssistant = m.companion;
+      }
+    }
+    return {
+      prevCompanions: prev,
+      lastAssistantCompanion: lastAssistant,
+      hasUserMessages: hasUser,
+    };
+  }, [messages]);
 
   const renderAvatar = (size: number, streaming = false) => {
     const state = streaming ? "TEXT_STREAMING" : "IDLE";
@@ -478,7 +855,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
   return (
     <div
       className="page-container conversation-page"
-      style={{ display: "flex", flexDirection: "row", height: "100%", overflow: "hidden", padding: 0 }}
+      style={{ display: "flex", flexDirection: "row", flex: 1, minHeight: 0, overflow: "hidden", padding: 0 }}
     >
       {/* Left Chat History Sidebar */}
       <aside
@@ -569,7 +946,8 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   </div>
                   <div style={{ fontSize: "11px", opacity: t.mode === "project" ? 0.9 : 0.5, marginTop: "2px", color: t.mode === "project" ? "#67e8f9" : undefined }}>
                     {(() => {
-                      const compLabel = t.companion.charAt(0).toUpperCase() + t.companion.slice(1);
+                      const comp = t.companion || "satura";
+                      const compLabel = comp.charAt(0).toUpperCase() + comp.slice(1);
                       if (t.mode === "project") {
                         const folderLabel = t.workspaceRoot
                           ? t.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() || t.workspaceRoot
@@ -786,7 +1164,7 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                     color: "var(--text-muted)",
                   }}
                 >
-                  Conversation only — project files, terminal, vault writes, browser &amp; UI tools disabled
+                  Conversation &amp; web search — project files, terminal, vault writes, browser &amp; UI tools disabled
                 </span>
               </div>
               {onNewProjectThread && (
@@ -850,248 +1228,16 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
               </div>
             )}
 
-            {messages.map((msg, msgIdx) => {
-              const isUser = msg.role === "user";
-              const prevCompanion = isUser
-                ? undefined
-                : messages
-                    .slice(0, msgIdx)
-                    .reverse()
-                    .find((m) => m.role === "assistant" && m.companion)?.companion;
-              const switchedCompanion =
-                !isUser && msg.companion && prevCompanion && prevCompanion !== msg.companion ? msg.companion : undefined;
-              return (
-                <React.Fragment key={msg.id}>
-                {switchedCompanion && (
-                  <div
-                    role="separator"
-                    aria-label={`Switched to ${companionLabel(switchedCompanion)}`}
-                    style={{ display: "flex", alignItems: "center", gap: "10px", fontSize: "11px", color: "var(--text-muted)" }}
-                  >
-                    <span style={{ flex: 1, height: "1px", background: "var(--border-subtle)" }} />
-                    <span className="font-mono">Switched to {companionLabel(switchedCompanion)}</span>
-                    <span style={{ flex: 1, height: "1px", background: "var(--border-subtle)" }} />
-                  </div>
-                )}
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: isUser ? "flex-end" : "flex-start",
-                    gap: "4px",
-                  }}
-                >
-                  <div
-                    style={{
-                      maxWidth: isUser ? "78%" : "92%",
-                      padding: isUser ? "11px 16px" : "4px 0",
-                      borderRadius: isUser ? "16px 16px 4px 16px" : "0",
-                      background: isUser ? "var(--bg-card-hover)" : "transparent",
-                      border: isUser ? "1px solid var(--border-subtle)" : "none",
-                      color: "var(--text-primary)",
-                      fontSize: "14.5px",
-                      lineHeight: 1.65,
-                      whiteSpace: "pre-wrap",
-                    }}
-                  >
-                    {!isUser && (
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "6px", fontSize: "11.5px", opacity: 0.65 }}>
-                        <span style={{ fontWeight: 600 }}>
-                          {msg.companion ? companionLabel(msg.companion) : activeMeta.label}
-                        </span>
-                        <button
-                          type="button"
-                          aria-label={copiedId === msg.id ? "Copied" : "Copy message"}
-                          onClick={() => handleCopy(msg.id, msg.content)}
-                          style={{
-                            background: "transparent",
-                            border: "none",
-                            color: "inherit",
-                            cursor: "pointer",
-                            fontSize: "11px",
-                            padding: 0,
-                          }}
-                        >
-                          {copiedId === msg.id ? <IconCheck size={12} /> : "Copy"}
-                        </button>
-                      </div>
-                    )}
-                    {isUser ? (
-                      <div>{msg.content}</div>
-                    ) : (
-                      <MarkdownText content={msg.content} />
-                    )}
-                    {(() => {
-                      if (!msg.citations || msg.citations.length === 0) return null;
-                      if (msg.isInterrupted) return null;
-                      if (msg.traces && msg.traces.length > 0 && msg.traces.every((tr) => tr.status === "failed")) {
-                        return null;
-                      }
-                      const seen = new Set<string>();
-                      const visibleCitations = msg.citations.filter((cite) => {
-                        if (
-                          !cite.source_url &&
-                          (cite.category === "conversation_history" || cite.category === "chat_history")
-                        ) {
-                          return false;
-                        }
-                        const key = `${cite.trust_tier || "local_verified"}|${cite.source_url || cite.category || ""}`;
-                        if (seen.has(key)) return false;
-                        seen.add(key);
-                        return true;
-                      });
-                      if (visibleCitations.length === 0) return null;
-                      return (
-                        <div style={{ marginTop: "8px", display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                          {visibleCitations.map((cite, cIdx) => {
-                            const tier = cite.trust_tier || "local_verified";
-                            const tierColor =
-                              tier === "local_verified"
-                                ? "#2dd4bf"
-                                : tier === "web_cited"
-                                  ? "#60a5fa"
-                                  : "#f59e0b";
-                            return (
-                              <span
-                                key={`${msg.id}_cite_${cIdx}`}
-                                className="font-mono"
-                                style={{
-                                  display: "inline-block",
-                                  maxWidth: "340px",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                  verticalAlign: "bottom",
-                                  fontSize: "10px",
-                                  padding: "2px 7px",
-                                  borderRadius: "4px",
-                                  border: `1px solid ${tierColor}55`,
-                                  background: "rgba(15, 23, 42, 0.55)",
-                                  color: tierColor,
-                                }}
-                                title={cite.source_url || cite.category || tier}
-                              >
-                                {tier}
-                                {cite.source_url ? ` · ${cite.source_url}` : cite.category ? ` · ${cite.category}` : ""}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      );
-                    })()}
-                    {msg.traces && msg.traces.length > 0 && (
-                      <div style={{ marginTop: "10px", display: "flex", flexDirection: "column", gap: "6px" }}>
-                        {msg.traces.map((tr, tIdx) => {
-                          const traceKey = `${msg.id}_tr_${tIdx}`;
-                          const isOpen = !!expandedTraces[traceKey];
-                          const isFailed = tr.status === "failed";
-                          return (
-                            <div
-                              key={traceKey}
-                              style={{
-                                border: `1px solid ${isFailed ? "rgba(244, 63, 94, 0.35)" : "rgba(45, 212, 191, 0.25)"}`,
-                                borderRadius: "8px",
-                                background: "rgba(3, 14, 20, 0.45)",
-                                fontSize: "12px",
-                              }}
-                            >
-                              <button
-                                type="button"
-                                aria-expanded={isOpen}
-                                onClick={() => setExpandedTraces((prev) => ({ ...prev, [traceKey]: !isOpen }))}
-                                style={{
-                                  width: "100%",
-                                  display: "flex",
-                                  alignItems: "center",
-                                  justifyContent: "space-between",
-                                  gap: "8px",
-                                  padding: "6px 10px",
-                                  background: "transparent",
-                                  border: "none",
-                                  color: "inherit",
-                                  cursor: "pointer",
-                                  fontFamily: "var(--font-mono)",
-                                  fontSize: "11px",
-                                }}
-                              >
-                                <span>
-                                  {isOpen ? "▾" : "▸"} {tr.toolName}
-                                </span>
-                                <span style={{ opacity: 0.75 }}>
-                                  {tr.isCached ? "cached · " : ""}
-                                  {tr.durationMs != null ? `${Math.round(tr.durationMs)}ms · ` : ""}
-                                  <span style={{ color: isFailed ? "#fb7185" : "#2dd4bf" }}>{tr.status}</span>
-                                </span>
-                              </button>
-                              {isOpen && tr.summary && (
-                                <pre
-                                  style={{
-                                    margin: 0,
-                                    padding: "6px 10px 8px",
-                                    borderTop: "1px solid rgba(255,255,255,0.06)",
-                                    fontFamily: "var(--font-mono)",
-                                    fontSize: "11px",
-                                    whiteSpace: "pre-wrap",
-                                    wordBreak: "break-word",
-                                    maxHeight: "160px",
-                                    overflowY: "auto",
-                                    opacity: 0.85,
-                                  }}
-                                >
-                                  {tr.summary}
-                                </pre>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                    {msg.failoverProvider && (
-                      <div style={{ marginTop: "6px" }}>
-                        <span
-                          className="font-mono"
-                          style={{
-                            fontSize: "10px",
-                            padding: "2px 7px",
-                            borderRadius: "4px",
-                            background: "rgba(245, 158, 11, 0.16)",
-                            border: "1px solid rgba(245, 158, 11, 0.45)",
-                            color: "#fbbf24",
-                          }}
-                        >
-                          CLOUD ({msg.failoverProvider})
-                        </span>
-                      </div>
-                    )}
-                    {msg.notices && msg.notices.length > 0 && (
-                      <div style={{ marginTop: "6px", display: "flex", flexDirection: "column", gap: "4px" }}>
-                        {msg.notices.map((note) => (
-                          <div
-                            key={note}
-                            role="note"
-                            style={{
-                              fontSize: "11px",
-                              lineHeight: 1.4,
-                              padding: "4px 8px",
-                              borderRadius: "4px",
-                              background: "var(--status-amber-glow)",
-                              borderLeft: "2px solid var(--status-amber)",
-                              color: "var(--status-amber)",
-                            }}
-                          >
-                            {note}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {msg.isInterrupted && (
-                      <div style={{ fontSize: "11px", opacity: 0.55, marginTop: "6px" }}>Stopped</div>
-                    )}
-                  </div>
-                </div>
-                </React.Fragment>
-              );
-            })}
+            {messages.map((msg, msgIdx) => (
+              <MessageRow
+                key={msg.id}
+                msg={msg}
+                prevCompanion={prevCompanions[msgIdx]}
+                activeLabel={activeMeta.label}
+                isCopied={copiedId === msg.id}
+                onCopy={handleCopy}
+              />
+            ))}
 
             {isGenerating && (
               <div
@@ -1274,6 +1420,42 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
               )}
             </div>
           )}
+          {swarmNotice && (
+            <div
+              role="status"
+              style={{
+                maxWidth: "740px",
+                margin: "0 auto 8px",
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                padding: "6px 10px",
+                borderRadius: "10px",
+                background: "rgba(34, 211, 238, 0.1)",
+                border: "1px solid rgba(34, 211, 238, 0.35)",
+                fontSize: "12px",
+                color: "#a5f3fc",
+              }}
+            >
+              <span style={{ flex: 1 }}>{swarmNotice}</span>
+              <button
+                type="button"
+                onClick={() => setSwarmNotice("")}
+                aria-label="Dismiss swarm notice"
+                style={{
+                  background: "transparent",
+                  border: "none",
+                  color: "inherit",
+                  cursor: "pointer",
+                  padding: "0 2px",
+                  fontSize: "13px",
+                  lineHeight: 1,
+                }}
+              >
+                ×
+              </button>
+            </div>
+          )}
           {!isGenerating && lastAssistantCompanion && lastAssistantCompanion !== selectedFamily && (
             <div
               role="status"
@@ -1340,11 +1522,32 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
                   const next = inputText.endsWith(" ") || !inputText ? `${inputText}@` : `${inputText} @`;
                   setInputText(next);
                   setCursorPos(next.length);
-                  setTimeout(() => textareaRef.current?.focus(), 20);
+                  scheduleFocus(20);
                 }}
                 style={{ alignSelf: "center", padding: "6px 10px" }}
               >
                 @ File
+              </button>
+            )}
+            {isProjectMode && (
+              <button
+                type="button"
+                className="caelus-chip"
+                aria-pressed={swarmMode}
+                title="Toggle parallel swarm mode (or type /swarm)"
+                onClick={() => {
+                  setSwarmMode((prev) => !prev);
+                  setSwarmNotice("");
+                }}
+                style={{
+                  alignSelf: "center",
+                  padding: "6px 10px",
+                  borderColor: swarmMode ? "rgba(34, 211, 238, 0.55)" : undefined,
+                  background: swarmMode ? "rgba(34, 211, 238, 0.14)" : undefined,
+                  color: swarmMode ? "#67e8f9" : undefined,
+                }}
+              >
+                Swarm
               </button>
             )}
             <button
@@ -1412,9 +1615,11 @@ export const ConversationPage: React.FC<ConversationPageProps> = ({
               ref={textareaRef}
               aria-label={`Message ${activeMeta.label}`}
               placeholder={
-                isProjectMode && activeFolderName
-                  ? `Ask or edit files in ${activeFolderName}...`
-                  : `Message ${activeMeta.label}...`
+                isProjectMode && swarmMode
+                  ? "Swarm mode: describe a multi-part goal, or separate tasks with | for parallel workers..."
+                  : isProjectMode && activeFolderName
+                    ? `Ask or edit files in ${activeFolderName}...`
+                    : `Message ${activeMeta.label}...`
               }
               rows={1}
               value={inputText}

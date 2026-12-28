@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 
 from caelus.agent.orchestrator import TokenChunk
 from caelus.config import CaelusConfig, MemoryConfig, ObsidianConfig
-from caelus.core.service import CaelusCoreService
+from caelus.core.service import CaelusCoreService, get_user_sid
 from caelus.gateway.router import ModelGateway, RoutingPolicy
 from caelus.ipc.client import NamedPipeClient
 from caelus.ipc.server import NamedPipeServer
@@ -34,7 +34,7 @@ from caelus.types import ChatChunk, JobProfile
 @pytest.mark.skipif(sys.platform != "win32", reason="Milestone M1 stack requires Windows Win32 APIs")
 def test_m1_end_to_end_core_daemon_and_ipc_cli():
     """End-to-end integration: CoreService daemon + NamedPipeServer + NamedPipeClient turn streaming."""
-    test_sid = "S-1-5-21-m1-e2e-test-01"
+    test_sid = get_user_sid()
     pipe_name = r"\\.\pipe\test-caelus-m1-e2e-01"
 
     mock_gateway = MagicMock(spec=ModelGateway)
@@ -93,7 +93,7 @@ def test_m1_end_to_end_core_daemon_and_ipc_cli():
 @pytest.mark.skipif(sys.platform != "win32", reason="Milestone M1 stack requires Windows Win32 APIs")
 def test_m1_concurrent_cli_clients_streaming(tmp_path: Path):
     """Multiple concurrent CLI sessions stream turns simultaneously over Named Pipe without crosstalk."""
-    test_sid = "S-1-5-21-m1-concurrent-02"
+    test_sid = get_user_sid()
     pipe_name = r"\\.\pipe\test-caelus-m1-concurrent-02"
 
     mock_gateway = MagicMock(spec=ModelGateway)

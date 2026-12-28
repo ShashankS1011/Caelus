@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import sqlite3
 import threading
@@ -13,6 +14,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from caelus.security.audit_ledger import _dpapi_protect, _dpapi_unprotect
 from caelus.security.sync_root import SyncRootBackend, WindowsRegistrySyncRoot
+
+logger = logging.getLogger(__name__)
 
 
 def normalize_content_hash(content: str) -> str:
@@ -125,13 +128,35 @@ class DeletionTombstoneLedger:
             if self.is_locked:
                 raise TombstoneIntegrityError("Tombstone ledger is locked due to integrity violation.")
             cur = self._conn.cursor()
+            committed = False
             try:
                 cur.execute("BEGIN IMMEDIATE;")
+                anchor = self.sync_root.read_anchor() if self.sync_root is not None else {}
+                if anchor is None:
+                    anchor = {}
+                anchor_seq = int(anchor.get("seq") or 0)
+                anchor_tail = str(anchor.get("tail_hmac") or "")
+                epoch = int(anchor.get("memory_epoch") or 1)
+
                 row = cur.execute(
                     "SELECT seq, entry_hmac FROM deletion_tombstones ORDER BY seq DESC LIMIT 1;"
                 ).fetchone()
                 next_seq = (int(row["seq"]) + 1) if row else 1
                 prev_hmac = str(row["entry_hmac"]) if row else self.GENESIS_HMAC
+
+                if anchor_seq > next_seq - 1:
+                    cur.execute("ROLLBACK;")
+                    self.is_locked = True
+                    raise TombstoneIntegrityError(
+                        f"Refusing to roll back sync-root anchor from seq={anchor_seq} to seq={next_seq}."
+                    )
+                if anchor_seq == 0 and anchor_tail:
+                    cur.execute("ROLLBACK;")
+                    self.is_locked = True
+                    raise TombstoneIntegrityError(
+                        "Corrupt sync-root anchor: seq=0 with non-empty tail_hmac."
+                    )
+
                 entry_hmac = self._compute_hmac(
                     next_seq, record_id, content_hash, source_uri_hash, now, prev_hmac
                 )
@@ -143,31 +168,44 @@ class DeletionTombstoneLedger:
                     """,
                     (next_seq, record_id, content_hash, source_uri_hash, now, prev_hmac, entry_hmac),
                 )
-                anchor = self.sync_root.read_anchor()
-                epoch = int(anchor.get("memory_epoch") or 1)
-                self.sync_root.write_anchor(seq=next_seq, tail_hmac=entry_hmac, memory_epoch=epoch)
                 cur.execute("COMMIT;")
-                return next_seq
+                committed = True
             except Exception:
-                try:
-                    cur.execute("ROLLBACK;")
-                except Exception:
-                    pass
+                if not committed:
+                    try:
+                        cur.execute("ROLLBACK;")
+                    except Exception:
+                        pass
                 raise
             finally:
                 cur.close()
+
+            if self.sync_root is not None:
+                try:
+                    self.sync_root.write_anchor(seq=next_seq, tail_hmac=entry_hmac, memory_epoch=epoch)
+                except Exception as exc:
+                    logger.error(
+                        "Failed to advance sync-root anchor to seq=%d after SQLite commit: %s",
+                        next_seq,
+                        exc,
+                    )
+                    raise
+            return next_seq
 
     def verify_integrity(self) -> Tuple[int, str]:
         """Verifies full HMAC chain and HKCU sync-root anchor. Fails closed on tamper or truncation."""
         with self._lock:
             try:
                 try:
-                    anchor = self.sync_root.read_anchor()
+                    anchor = self.sync_root.read_anchor() if self.sync_root is not None else {}
                 except Exception as exc:
                     raise TombstoneIntegrityError(f"Sync-root anchor read failed: {exc}") from exc
+                if anchor is None:
+                    anchor = {}
 
                 anchor_seq = int(anchor.get("seq") or 0)
                 anchor_tail = str(anchor.get("tail_hmac") or "")
+                anchor_epoch = int(anchor.get("memory_epoch") or 1)
 
                 rows = self._conn.execute(
                     "SELECT seq, record_id, content_hash, source_uri_hash, deleted_at, prev_hmac, entry_hmac "
@@ -211,9 +249,23 @@ class DeletionTombstoneLedger:
                         f"Tombstone ledger truncated/rolled back: HKCU seq={anchor_seq} > ledger seq={last_seq}"
                     )
                 if last_seq > 0 and anchor_seq == 0:
-                    raise TombstoneIntegrityError(
-                        "HKCU sync-root anchor missing while tombstone ledger is non-empty."
-                    )
+                    if last_seq == 1 and not anchor_tail:
+                        logger.warning(
+                            "Recovering missing sync-root anchor for valid first deletion (seq=1)."
+                        )
+                        if self.sync_root is not None:
+                            try:
+                                self.sync_root.write_anchor(
+                                    seq=1, tail_hmac=tail_hmac, memory_epoch=anchor_epoch
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Could not persist recovered seq=1 sync-root anchor: %s", exc
+                                )
+                    else:
+                        raise TombstoneIntegrityError(
+                            "HKCU sync-root anchor missing while tombstone ledger is non-empty."
+                        )
                 if anchor_seq > 0:
                     if not anchor_tail or anchor_row_hmac is None or not hmac.compare_digest(anchor_tail, anchor_row_hmac):
                         raise TombstoneIntegrityError("Tombstone anchor HMAC does not match HKCU sync-root anchor")

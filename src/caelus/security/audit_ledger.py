@@ -6,9 +6,12 @@ import atexit
 import hashlib
 import hmac
 import json
+import logging
+import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import threading
 import weakref
 from contextlib import contextmanager
@@ -24,13 +27,16 @@ from ctypes import wintypes
 
 try:
     import keyring
+    from keyring.errors import NoKeyringError as _KeyringNoBackendError
 except Exception:
     keyring = None
+    _KeyringNoBackendError = ()  # type: ignore[assignment,misc]
 
 from caelus.protocols import CaelusError
 from caelus.security.tool_registry import PermissionTier
 from caelus.win32_types import configure_crypt32, configure_kernel32
 
+logger = logging.getLogger(__name__)
 _active_ledgers = weakref.WeakSet()
 
 
@@ -167,6 +173,92 @@ def sanitize_audit_arguments(data: Any, tool_name: Optional[str] = None) -> Any:
 
 
 
+def _parse_keyring_master_key(stored_val: Any) -> bytes:
+    if not isinstance(stored_val, str) or not stored_val.strip():
+        raise AuditIntegrityError("Stored keyring audit master key is empty or invalid.")
+    try:
+        decoded = bytes.fromhex(stored_val.strip())
+    except ValueError as exc:
+        raise AuditIntegrityError(f"Stored keyring audit master key is malformed: {exc}") from exc
+    if len(decoded) != 32:
+        raise AuditIntegrityError(
+            f"Stored keyring audit master key has invalid length: {len(decoded)} bytes."
+        )
+    return decoded
+
+
+def _ledger_has_records(log_path: Path) -> bool:
+    if not log_path.exists():
+        return False
+    try:
+        size = log_path.stat().st_size
+        if size == 0:
+            return False
+        max_chunks = (size // 65536) + 2
+        with open(log_path, "rb") as fh:
+            for _ in range(max_chunks):
+                chunk = fh.read(65536)
+                if not chunk:
+                    return False
+                if chunk.strip():
+                    return True
+        return False
+    except OSError as exc:
+        raise AuditIntegrityError(f"Failed to inspect audit log before creating master key: {exc}") from exc
+
+
+def _read_master_key_file(target_file: Path) -> bytes:
+    try:
+        encrypted_data = target_file.read_bytes()
+    except OSError as exc:
+        raise AuditIntegrityError(f"Failed to read audit master key file {target_file}: {exc}") from exc
+    if not encrypted_data:
+        raise AuditIntegrityError(f"Audit master key file is empty: {target_file}")
+    try:
+        decrypted_key = _dpapi_unprotect(encrypted_data)
+    except Exception as exc:
+        raise AuditIntegrityError(f"Failed to decrypt audit master key file {target_file}: {exc}") from exc
+    if len(decrypted_key) != 32:
+        raise AuditIntegrityError(
+            f"Decrypted audit master key has invalid length ({len(decrypted_key)} bytes)."
+        )
+    return decrypted_key
+
+
+def _write_master_key_file_atomic(target_file: Path, key: bytes) -> bytes:
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    encrypted_blob = _dpapi_protect(key)
+    with tempfile.NamedTemporaryFile(
+        dir=target_file.parent, prefix=".master_key_", suffix=".tmp", delete=False
+    ) as tf:
+        tmp_path = Path(tf.name)
+        tf.write(encrypted_blob)
+        tf.flush()
+        os.fsync(tf.fileno())
+    try:
+        try:
+            os.link(tmp_path, target_file)
+            return key
+        except FileExistsError:
+            return _read_master_key_file(target_file)
+        except OSError:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            try:
+                fd = os.open(str(target_file), flags, 0o600)
+            except FileExistsError:
+                return _read_master_key_file(target_file)
+            with os.fdopen(fd, "wb") as ef:
+                ef.write(encrypted_blob)
+                ef.flush()
+                os.fsync(ef.fileno())
+            return key
+    finally:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+
+
 class AuditIntegrityError(CaelusError):
     """Raised when audit ledger tampering, corruption, or truncation is detected."""
     pass
@@ -245,10 +337,19 @@ class AuditLedger:
             self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
         self.key_path = Path(key_path) if key_path is not None else None
-        self.master_key = master_key or self.get_or_create_master_key(key_path=self.key_path)
         self.is_locked = False
         self._lock = threading.Lock()
         self._checkpoint_conn: Optional[sqlite3.Connection] = None
+        if master_key is not None:
+            self.master_key = master_key
+        else:
+            try:
+                self.master_key = self.get_or_create_master_key(
+                    key_path=self.key_path, log_path=self.log_path
+                )
+            except AuditIntegrityError:
+                self.is_locked = True
+                raise
         self._last_record_cache: Optional[Tuple[int, str]] = None
         self._last_log_size: int = -1
 
@@ -264,52 +365,76 @@ class AuditLedger:
                 pass
 
     @classmethod
-    def get_or_create_master_key(cls, key_path: Optional[Path] = None) -> bytes:
-        """Retrieve master key from Windows Credential Manager / DPAPI via keyring or fallback to DPAPI file."""
+    def get_or_create_master_key(
+        cls,
+        key_path: Optional[Path] = None,
+        log_path: Optional[Path] = None,
+    ) -> bytes:
+        """Retrieve master key from keyring or DPAPI file; fall back to valid master.key on keyring read errors."""
         target_file = Path(key_path) if key_path is not None else (Path.home() / ".caelus" / "master.key")
+        check_log = (
+            Path(log_path)
+            if log_path is not None
+            else ((Path.home() / ".caelus" / "audit" / "audit.jsonl") if key_path is None else None)
+        )
 
-        # 1. Try keyring if available
+        # 1. Try keyring if available (malformed non-None value always fails closed immediately)
+        keyring_err: Optional[Exception] = None
         if keyring is not None:
             try:
-                stored_hex = keyring.get_password(cls.KEYRING_SERVICE, cls.KEYRING_USERNAME)
-                if stored_hex:
-                    return bytes.fromhex(stored_hex)
-            except Exception:
-                pass
+                stored_val = keyring.get_password(cls.KEYRING_SERVICE, cls.KEYRING_USERNAME)
+            except Exception as exc:
+                keyring_err = exc
+            else:
+                if stored_val is not None:
+                    return _parse_keyring_master_key(stored_val)
 
-        # 2. Try loading from DPAPI-protected file .caelus/master.key
+        # 2. Load existing DPAPI-protected master.key (also serves as fallback on keyring read errors)
         if target_file.exists():
-            try:
-                encrypted_data = target_file.read_bytes()
-                if encrypted_data:
-                    decrypted_key = _dpapi_unprotect(encrypted_data)
-                    if len(decrypted_key) == 32:
-                        return decrypted_key
-            except Exception:
-                pass
+            key = _read_master_key_file(target_file)
+            if keyring_err is not None:
+                logger.warning(
+                    "Failed to read audit master key from keyring (%s); falling back to existing master.key.",
+                    type(keyring_err).__name__,
+                )
+            return key
 
-        # 3. Generate a new 32-byte key
+        # 3. Without master.key, only NoKeyringError (missing backend) may proceed to clean first-run init
+        is_no_keyring = bool(_KeyringNoBackendError) and isinstance(keyring_err, _KeyringNoBackendError)
+        if keyring_err is not None and not is_no_keyring:
+            raise AuditIntegrityError(
+                f"Failed to read audit master key from keyring: {keyring_err}"
+            ) from keyring_err
+
+        # 4. Refuse to mint a fresh key if the audit ledger already contains records
+        if check_log is not None and _ledger_has_records(check_log):
+            raise AuditIntegrityError(
+                f"Audit ledger {check_log} contains existing records but no master key is present."
+            )
+
+        # 5. Generate and durably persist a new 32-byte key on genuine clean first run
         new_key = secrets.token_bytes(32)
-
-        # 4. Try storing in keyring first
-        keyring_saved = False
-        if keyring is not None:
+        if keyring is not None and keyring_err is None:
             try:
                 keyring.set_password(cls.KEYRING_SERVICE, cls.KEYRING_USERNAME, new_key.hex())
-                keyring_saved = True
-            except Exception:
-                keyring_saved = False
+                return new_key
+            except Exception as exc:
+                logger.warning("Failed to persist audit master key to keyring (%s).", type(exc).__name__)
+        elif keyring_err is not None:
+            logger.warning(
+                "No keyring backend available (%s); persisting audit master key to master.key.",
+                type(keyring_err).__name__,
+            )
 
-        # 5. If keyring fails or is unavailable, use Windows DPAPI via CryptProtectData to store
-        if not keyring_saved:
-            try:
-                target_file.parent.mkdir(parents=True, exist_ok=True)
-                encrypted_blob = _dpapi_protect(new_key)
-                target_file.write_bytes(encrypted_blob)
-            except Exception:
-                pass
-
-        return new_key
+        try:
+            return _write_master_key_file_atomic(target_file, new_key)
+        except AuditIntegrityError:
+            raise
+        except Exception as exc:
+            logger.warning("Failed to persist audit master key to %s (%s).", target_file, type(exc).__name__)
+            raise AuditIntegrityError(
+                "Failed to persist newly generated audit master key to keyring or master.key."
+            ) from exc
 
     def _get_checkpoint_conn(self) -> sqlite3.Connection:
         if self._checkpoint_conn is None:

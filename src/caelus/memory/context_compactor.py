@@ -74,27 +74,39 @@ def estimate_tools_tokens(tools: Optional[List[Any]]) -> int:
 
 
 def group_messages_into_turns(messages: List[ChatMessage]) -> List[List[ChatMessage]]:
-    """Groups messages into atomic turns.
+    """Groups messages into atomic turns anchored at Role.USER.
 
-    An assistant message with tool calls and all subsequent tool messages that respond
-    to it form a single atomic turn. Other messages form individual atomic turns.
+    Each Role.USER message and all following assistant/tool messages until the next
+    Role.USER form a single atomic turn. Any leading non-USER messages stay grouped
+    together as an initial group rather than being dropped.
     """
     turns: List[List[ChatMessage]] = []
-    i = 0
-    n = len(messages)
-    while i < n:
-        msg = messages[i]
-        if msg.role == Role.ASSISTANT and msg.tool_calls:
-            turn = [msg]
-            i += 1
-            while i < n and messages[i].role == Role.TOOL:
-                turn.append(messages[i])
-                i += 1
-            turns.append(turn)
+    current: List[ChatMessage] = []
+    for msg in messages:
+        if msg.role == Role.USER and current:
+            turns.append(current)
+            current = [msg]
         else:
-            turns.append([msg])
-            i += 1
+            current.append(msg)
+    if current:
+        turns.append(current)
     return turns
+
+
+def _strip_leading_orphan_tool_prefix(messages: List[ChatMessage]) -> List[ChatMessage]:
+    """Drops leading non-system assistant(tool_calls)/tool messages lacking a preceding user turn."""
+    idx = 0
+    n = len(messages)
+    while idx < n and messages[idx].role == Role.SYSTEM:
+        idx += 1
+    sys_prefix = messages[:idx]
+    body_idx = idx
+    while body_idx < n and (
+        messages[body_idx].role == Role.TOOL
+        or (messages[body_idx].role == Role.ASSISTANT and bool(messages[body_idx].tool_calls))
+    ):
+        body_idx += 1
+    return sys_prefix + messages[body_idx:]
 
 
 _SUMMARY_FILE_RE = re.compile(
@@ -119,6 +131,47 @@ def _dedupe_capped(items: List[str], cap: int) -> List[str]:
             seen.add(clean)
             out.append(clean)
     return out[-cap:]
+
+
+def _scrub_strings_recursive(data: Any) -> Any:
+    """Recursively applies secret-pattern scrubbing to strings without mutating inputs."""
+    if isinstance(data, str):
+        return scrub_secrets_from_string(data)
+    if isinstance(data, dict):
+        return {k: _scrub_strings_recursive(v) for k, v in data.items()}
+    if isinstance(data, list):
+        return [_scrub_strings_recursive(item) for item in data]
+    if isinstance(data, tuple):
+        return tuple(_scrub_strings_recursive(item) for item in data)
+    return data
+
+
+def _sanitize_tool_call_value(value: Any, tool_name: Optional[str]) -> Any:
+    """Returns a secret-scrubbed copy of tool-call arguments/extra metadata."""
+    if isinstance(value, str):
+        if not value.strip():
+            return value
+        try:
+            parsed = json.loads(value)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return scrub_secrets_from_string(value)
+        sanitized = _scrub_strings_recursive(sanitize_audit_arguments(parsed, tool_name=tool_name))
+        return json.dumps(sanitized, ensure_ascii=False)
+    if isinstance(value, (dict, list, tuple)):
+        return _scrub_strings_recursive(sanitize_audit_arguments(value, tool_name=tool_name))
+    return value if value is None else scrub_secrets_from_string(str(value))
+
+
+def _sanitize_tool_call_dump(tc: Any) -> Dict[str, Any]:
+    """Dumps a ToolCall with secret-scrubbed arguments and extra fields, preserving structure."""
+    dumped = tc.model_dump()
+    tool_name = dumped.get("name")
+    dumped["arguments"] = _sanitize_tool_call_value(dumped.get("arguments"), tool_name)
+    if dumped.get("extra_fields") is not None:
+        dumped["extra_fields"] = _sanitize_tool_call_value(dumped["extra_fields"], tool_name)
+    if dumped.get("function_extra_fields") is not None:
+        dumped["function_extra_fields"] = _sanitize_tool_call_value(dumped["function_extra_fields"], tool_name)
+    return dumped
 
 
 class ContextCompactor:
@@ -229,7 +282,8 @@ class ContextCompactor:
             if msg.tool_calls:
                 for tc in msg.tool_calls:
                     tools.append(tc.name)
-                    files.extend(_SUMMARY_FILE_RE.findall(str(tc.arguments or "")))
+                    safe_tc_args = _sanitize_tool_call_value(tc.arguments or "", tc.name)
+                    files.extend(_SUMMARY_FILE_RE.findall(str(safe_tc_args)))
             if msg.role == Role.TOOL and msg.name:
                 tools.append(msg.name)
             if not msg.content:
@@ -285,6 +339,7 @@ class ContextCompactor:
         session_id: Optional[str] = None,
         model_num_ctx: Optional[int] = None,
         tool_schema_tokens: int = 0,
+        persist: bool = True,
     ) -> Tuple[List[ChatMessage], int]:
         """Projects messages to fit within token budget across 3 stages without mutating caller list."""
         if not messages:
@@ -306,7 +361,7 @@ class ContextCompactor:
         # Stage 1: micro_compact projection
         projected = self.micro_compact(messages)
         if estimate_history_tokens(projected) <= budget:
-            return projected, 0
+            return _strip_leading_orphan_tool_prefix(projected), 0
 
         has_system = projected[0].role == Role.SYSTEM
         system_msg = projected[0] if has_system else None
@@ -317,7 +372,7 @@ class ContextCompactor:
             result = [system_msg] if system_msg is not None else []
             if turns:
                 result.extend(turns[0])
-            return result, 0
+            return _strip_leading_orphan_tool_prefix(result), 0
 
         # Stage 2: Load incremental session summary if it fits alongside system + latest turn
         summary_msg: Optional[ChatMessage] = None
@@ -328,7 +383,7 @@ class ContextCompactor:
                 if existing_summary and existing_summary.get("summary"):
                     existing_summary_text = existing_summary["summary"]
                     cand_sum = self._make_summary_message(existing_summary_text)
-                    min_with_sum = ([system_msg] if system_msg else []) + [cand_sum] + list(turns[-1])
+                    min_with_sum = ([system_msg] if system_msg else []) + [cand_sum] + _strip_leading_orphan_tool_prefix(list(turns[-1]))
                     if estimate_history_tokens(min_with_sum) <= budget:
                         summary_msg = cand_sum
             except Exception as exc:
@@ -339,14 +394,16 @@ class ContextCompactor:
         pruned_messages: List[ChatMessage] = []
 
         def build_candidate(active_summary: Optional[ChatMessage] = summary_msg) -> List[ChatMessage]:
+            post_sys: List[ChatMessage] = []
+            for t in middle_turns:
+                post_sys.extend(t)
+            post_sys.extend(latest_turn)
             cand: List[ChatMessage] = []
             if system_msg is not None:
                 cand.append(system_msg)
             if active_summary is not None:
                 cand.append(active_summary)
-            for t in middle_turns:
-                cand.extend(t)
-            cand.extend(latest_turn)
+            cand.extend(_strip_leading_orphan_tool_prefix(post_sys))
             return cand
 
         # Stage 3: Iteratively prune oldest middle turns atomically until within budget
@@ -354,14 +411,15 @@ class ContextCompactor:
             pruned_turn = middle_turns.pop(0)
             pruned_messages.extend(pruned_turn)
 
-        # Persist/update incremental session summary and include it immediately if it fits
+        # Build incremental session summary (persist to SQLite only when persist=True)
         if session_id and pruned_messages and self.store is not None and hasattr(self.store, "save_session_summary"):
             try:
                 summary_text = self._build_deterministic_summary(
                     pruned_messages,
                     existing_summary=existing_summary_text,
                 )
-                await self.store.save_session_summary(session_id, summary_text, len(messages))
+                if persist:
+                    await self.store.save_session_summary(session_id, summary_text, len(messages))
                 fresh_sum = self._make_summary_message(summary_text)
                 if estimate_history_tokens(build_candidate(fresh_sum)) <= budget:
                     summary_msg = fresh_sum
@@ -369,20 +427,23 @@ class ContextCompactor:
                 logger.debug("Failed saving incremental session summary: %s", sum_err)
 
         # Idempotent archival of pruned turns to SQLite using deterministic session+content IDs
-        if self.store is not None and pruned_messages:
+        if persist and self.store is not None and pruned_messages:
             archive_records: List[MemoryRecord] = []
             sess_key = session_id or "default"
             for p in pruned_messages:
                 raw_text = extract_text_from_content(p.content)
                 content_text = enforce_persisted_content_bounds(raw_text) if (raw_text and raw_text.strip()) else ""
+                sanitized_tool_calls: List[Dict[str, Any]] = []
                 if p.tool_calls:
                     tc_parts: List[str] = []
                     for tc in p.tool_calls:
-                        try:
-                            parsed_a = json.loads(tc.arguments) if isinstance(tc.arguments, str) and tc.arguments.strip() else {}
-                            safe_a = json.dumps(sanitize_audit_arguments(parsed_a, tool_name=tc.name))
-                        except Exception:
-                            safe_a = scrub_secrets_from_string(str(tc.arguments))
+                        dumped_tc = _sanitize_tool_call_dump(tc)
+                        sanitized_tool_calls.append(dumped_tc)
+                        safe_raw = dumped_tc.get("arguments")
+                        if isinstance(safe_raw, str):
+                            safe_a = safe_raw if safe_raw.strip() else "{}"
+                        else:
+                            safe_a = json.dumps(safe_raw if safe_raw is not None else {}, ensure_ascii=False)
                         tc_parts.append(f"{tc.name}({safe_a})")
                     tc_desc = " ".join(tc_parts)
                     if content_text:
@@ -396,8 +457,8 @@ class ContextCompactor:
                     ).hexdigest()[:16]
                     rec_id = f"hist-{digest}"
                     meta: Dict[str, Any] = {"role": p.role.value, "session_id": sess_key}
-                    if p.tool_calls:
-                        meta["tool_calls"] = [tc.model_dump() for tc in p.tool_calls]
+                    if sanitized_tool_calls:
+                        meta["tool_calls"] = sanitized_tool_calls
                     if p.tool_call_id:
                         meta["tool_call_id"] = p.tool_call_id
                     archive_records.append(

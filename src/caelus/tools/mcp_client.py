@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
+from caelus import __version__
 from caelus.config import McpServerConfig
 from caelus.protocols import PermissionDeniedError
 from caelus.security.injection_guard import InjectionClassifier
@@ -211,7 +212,7 @@ class McpServerConnection:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "caelus", "version": "1.1.0"},
+                "clientInfo": {"name": "caelus", "version": __version__},
             },
         )
         self.server_info = dict(init_result or {}) if isinstance(init_result, dict) else {}

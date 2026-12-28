@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, asdict
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -31,6 +32,7 @@ from caelus.security.process_guard import CREATE_SUSPENDED, WindowsProcessGuard
 from caelus.types import JobProfile
 
 logger = logging.getLogger(__name__)
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 _INTERNAL_BRACKET_TAG_RE = re.compile(
     r"\[(?:[a-z][a-z0-9]*_[a-z0-9_]+|system|assistant|user|inferred|observed|retrieved|cached|unverified|tool_call|tool_result|source:[^\]]*|memory_ref[^\]]*)\]",
@@ -194,6 +196,56 @@ def _find_kokoro_voices_path(custom_path: Optional[str] = None) -> Optional[Path
     return None
 
 
+def _find_piper_binary_path(custom_path: Optional[str] = None) -> Optional[Path]:
+    """Finds Piper binary from explicit argument, config, PATH, or 1-click install paths."""
+    candidates: List[str] = []
+    if custom_path:
+        candidates.append(str(custom_path))
+    try:
+        from caelus.config import get_config
+        cfg_bin = getattr(get_config().speech, "piper_binary_path", None)
+        if cfg_bin:
+            candidates.append(str(cfg_bin))
+    except Exception:
+        pass
+    for raw in candidates:
+        p = Path(raw)
+        if p.is_file():
+            return p.resolve()
+        found = shutil.which(raw)
+        if found:
+            return Path(found).resolve()
+
+    home_bin = Path.home() / ".caelus" / "models" / "piper" / "bin"
+    for p in (home_bin / "piper.exe", home_bin / "piper" / "piper.exe"):
+        if p.is_file():
+            return p.resolve()
+    return None
+
+
+def _find_piper_model_path(custom_path: Optional[str] = None) -> Optional[Path]:
+    """Finds Piper ONNX voice model from explicit argument, config, or 1-click install path."""
+    candidates: List[str] = []
+    if custom_path:
+        candidates.append(str(custom_path))
+    try:
+        from caelus.config import get_config
+        cfg_model = getattr(get_config().speech, "piper_model_path", None)
+        if cfg_model:
+            candidates.append(str(cfg_model))
+    except Exception:
+        pass
+    for raw in candidates:
+        p = Path(raw)
+        if p.is_file():
+            return p.resolve()
+
+    default_voice = Path.home() / ".caelus" / "models" / "piper" / "voices" / "en_US-lessac-medium.onnx"
+    if default_voice.is_file():
+        return default_voice.resolve()
+    return None
+
+
 @dataclass(frozen=True)
 class KokoroVoice:
     """Metadata describing a Kokoro neural synthesis voice."""
@@ -328,8 +380,12 @@ class TextToSpeech(TextToSpeechEngine):
                 self.active_engine = "kokoro"
                 self.model_path = str(kokoro_m)
                 self.voices_path = str(kokoro_v)
-            elif Path(self.piper_path).is_file() or bool(shutil.which(self.piper_path)):
+            elif (found_piper := _find_piper_binary_path(self.piper_path)) is not None:
                 self.active_engine = "piper"
+                self.piper_path = str(found_piper)
+                found_piper_model = _find_piper_model_path(model_path)
+                if found_piper_model is not None:
+                    self.model_path = str(found_piper_model)
             else:
                 self.active_engine = "sapi5"
                 if not kokoro_installed:
@@ -454,10 +510,8 @@ class TextToSpeech(TextToSpeechEngine):
 
     @property
     def is_piper_available(self) -> bool:
-        """Checks if Piper executable is present on disk or in PATH."""
-        if not self.piper_path:
-            return False
-        return Path(self.piper_path).is_file() or bool(shutil.which(self.piper_path))
+        """Checks if Piper executable is present on disk, in PATH, or in default install locations."""
+        return _find_piper_binary_path(self.piper_path) is not None
 
     @property
     def is_sapi5_available(self) -> bool:
@@ -625,13 +679,16 @@ class TextToSpeech(TextToSpeechEngine):
 
     async def _synthesize_piper(self, text: str, timeout: float = 15.0) -> bytes:
         """Executes Piper as a clean OS subprocess under Win32 Job Object sandboxing."""
-        cmd = [self.piper_path]
+        piper_bin = str(_find_piper_binary_path(self.piper_path) or self.piper_path)
+        cmd = [piper_bin]
         if self.model_path:
             cmd.extend(["--model", self.model_path])
         cmd.append("--output-raw")
 
         job_handle = self._ensure_job_object()
-        creationflags = CREATE_SUSPENDED if (sys.platform == "win32" and job_handle) else 0
+        creationflags = (
+            (_CREATE_NO_WINDOW | (CREATE_SUSPENDED if job_handle else 0)) if sys.platform == "win32" else 0
+        )
 
         process: Optional[asyncio.subprocess.Process] = None
         try:
@@ -722,7 +779,9 @@ class TextToSpeech(TextToSpeechEngine):
             return b""
 
         job_handle = self._ensure_job_object()
-        creationflags = CREATE_SUSPENDED if (sys.platform == "win32" and job_handle) else 0
+        creationflags = (
+            (_CREATE_NO_WINDOW | (CREATE_SUSPENDED if job_handle else 0)) if sys.platform == "win32" else 0
+        )
 
         process: Optional[asyncio.subprocess.Process] = None
         try:
@@ -796,7 +855,9 @@ class TextToSpeech(TextToSpeechEngine):
 
         # 1. Kokoro 82M ONNX Primary Synthesis
         if use_kokoro:
-            kokoro = self._get_kokoro()
+            kokoro = self._kokoro_instance
+            if kokoro is None and not self._kokoro_failed:
+                kokoro = await asyncio.to_thread(self._get_kokoro)
             if kokoro is not None:
                 try:
                     chunks_yielded = 0
@@ -830,7 +891,8 @@ class TextToSpeech(TextToSpeechEngine):
                     logger.warning("TextToSpeech: %s; falling back to SAPI5 for remainder of session", self.last_fallback_reason)
 
         # 2. Piper Secondary Synthesis
-        if self.active_engine == "piper" or self.is_piper_available:
+        piper_direct = bool(self.piper_path and (Path(self.piper_path).is_file() or shutil.which(self.piper_path)))
+        if self.active_engine == "piper" or (not is_tamil and piper_direct):
             try:
                 audio_bytes = await self._synthesize_piper(spoken_text)
                 if not self._stopped and audio_bytes:

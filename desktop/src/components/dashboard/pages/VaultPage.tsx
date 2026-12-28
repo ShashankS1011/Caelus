@@ -4,6 +4,8 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { IconSearch } from "../../ui/Icons";
+import { MarkdownText } from "../../common/MarkdownText";
+import { stripYamlFrontmatter } from "../../common/markdownParser";
 
 export interface VaultNoteMeta {
   id: string;
@@ -43,12 +45,14 @@ export const VaultPage: React.FC<VaultPageProps> = ({ onAskAboutNote }) => {
   const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
   const [vaultPath, setVaultPath] = useState<string>(() => {
+    if (isTauri) return "";
     try {
       return localStorage.getItem(VAULT_STORAGE_KEY) || "";
     } catch {
       return "";
     }
   });
+  const [vaultReady, setVaultReady] = useState<boolean>(() => !isTauri);
   const [notes, setNotes] = useState<VaultNoteMeta[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
@@ -109,20 +113,41 @@ export const VaultPage: React.FC<VaultPageProps> = ({ onAskAboutNote }) => {
 
   // Load saved vault path from backend onboarding state if present
   useEffect(() => {
-    if (!isTauri) return;
+    if (!isTauri) {
+      setVaultReady(true);
+      return;
+    }
+    let cancelled = false;
     import("@tauri-apps/api/core").then(async ({ invoke }) => {
       try {
         const res = await invoke<{ obsidian?: { vault_path?: string }; obsidian_vault_path?: string }>("get_onboarding_state");
         const detected = (res?.obsidian?.vault_path || res?.obsidian_vault_path || "").trim();
-        if (detected) {
-          setVaultPath(detected);
-          try {
-            localStorage.setItem(VAULT_STORAGE_KEY, detected);
-          } catch {}
+        if (!cancelled) {
+          if (detected) {
+            setVaultPath(detected);
+            try {
+              localStorage.setItem(VAULT_STORAGE_KEY, detected);
+            } catch {}
+          } else {
+            setVaultPath("");
+            try {
+              localStorage.removeItem(VAULT_STORAGE_KEY);
+            } catch {}
+          }
         }
-      } catch {}
-      void refreshObsidianStatus();
+      } catch {
+      } finally {
+        if (!cancelled) {
+          setVaultReady(true);
+        }
+      }
+      if (!cancelled) {
+        void refreshObsidianStatus();
+      }
     });
+    return () => {
+      cancelled = true;
+    };
   }, [isTauri]);
 
   const handleChangeSyncMode = async (nextMode: "auto_watch" | "manual_only" | "paused") => {
@@ -217,14 +242,14 @@ export const VaultPage: React.FC<VaultPageProps> = ({ onAskAboutNote }) => {
   };
 
   useEffect(() => {
-    if (vaultPath) {
+    if (vaultReady && vaultPath) {
       void loadVaultNotes(vaultPath);
     }
-  }, [vaultPath]);
+  }, [vaultReady, vaultPath]);
 
   // Read note content when selectedNote changes
   useEffect(() => {
-    if (!selectedNote || !vaultPath || !isTauri) {
+    if (!selectedNote || !vaultPath || !vaultReady || !isTauri) {
       setNoteContent("");
       return;
     }
@@ -265,14 +290,15 @@ export const VaultPage: React.FC<VaultPageProps> = ({ onAskAboutNote }) => {
       });
       if (picked && picked.trim()) {
         const clean = picked.trim();
-        setVaultPath(clean);
-        setSelectedNote(null);
-        try {
-          localStorage.setItem(VAULT_STORAGE_KEY, clean);
-        } catch {}
         await invoke("complete_onboarding", {
           payload: { obsidian: { vault_path: clean, enabled: true }, terms_accepted: true },
         });
+        setSelectedNote(null);
+        setVaultPath(clean);
+        setVaultReady(true);
+        try {
+          localStorage.setItem(VAULT_STORAGE_KEY, clean);
+        } catch {}
         void refreshObsidianStatus();
       }
     } catch (err) {
@@ -819,12 +845,17 @@ export const VaultPage: React.FC<VaultPageProps> = ({ onAskAboutNote }) => {
                         fontSize: "13px",
                         lineHeight: 1.6,
                         color: "var(--text-secondary)",
-                        whiteSpace: "pre-wrap",
                         overflowY: "auto",
                         minHeight: "140px",
                       }}
                     >
-                      {noteLoading ? "Loading note..." : noteContent || "(Empty note)"}
+                      {noteLoading ? (
+                        "Loading note..."
+                      ) : stripYamlFrontmatter(noteContent).trim() ? (
+                        <MarkdownText content={noteContent} />
+                      ) : (
+                        "(Empty note)"
+                      )}
                     </div>
 
                     <div>
@@ -969,8 +1000,14 @@ export const VaultPage: React.FC<VaultPageProps> = ({ onAskAboutNote }) => {
                   <>
                     <div className="font-mono" style={{ fontSize: "11px", color: "var(--text-muted)" }}>{selectedNote.rel_path}</div>
                     <h3 style={{ margin: "4px 0 12px", fontFamily: "var(--font-serif)", fontSize: "26px", fontWeight: 400 }}>{selectedNote.title}</h3>
-                    <div style={{ whiteSpace: "pre-wrap", fontSize: "13.5px", lineHeight: 1.65, color: "var(--text-secondary)" }}>
-                      {noteLoading ? "Loading note..." : noteContent || "(Empty note)"}
+                    <div style={{ fontSize: "13.5px", lineHeight: 1.65, color: "var(--text-secondary)" }}>
+                      {noteLoading ? (
+                        "Loading note..."
+                      ) : stripYamlFrontmatter(noteContent).trim() ? (
+                        <MarkdownText content={noteContent} />
+                      ) : (
+                        "(Empty note)"
+                      )}
                     </div>
                   </>
                 ) : (

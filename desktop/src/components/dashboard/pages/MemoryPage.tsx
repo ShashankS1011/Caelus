@@ -5,6 +5,7 @@
 import React, { useEffect, useState } from "react";
 import { SaturaCharacter } from "../../characters/CelestialCharacters";
 import { IconRefresh, IconSpark } from "../../ui/Icons";
+import { MarkdownText } from "../../common/MarkdownText";
 
 interface MemoryItem {
   id: string;
@@ -57,6 +58,8 @@ interface MemoryPageProps {
   daemonConnected: boolean;
 }
 
+const MEMORY_QUERY_LIMIT = 40;
+
 export const MemoryPage: React.FC<MemoryPageProps> = ({ daemonConnected }) => {
   const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   const [activeTab, setActiveTab] = useState<"memories" | "graph" | "workflows" | "scratchpad">("memories");
@@ -83,7 +86,7 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ daemonConnected }) => {
       const { invoke } = await import("@tauri-apps/api/core");
       const res = await invoke<{ memories?: MemoryItem[] } | MemoryItem[]>("query_memory", {
         query: q,
-        limit: 40,
+        limit: MEMORY_QUERY_LIMIT,
       });
       setMemories(Array.isArray(res) ? res : res?.memories || []);
     } catch (e) {
@@ -279,6 +282,9 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ daemonConnected }) => {
     }
   };
 
+  const loadedMemoryCountLabel =
+    memories.length >= MEMORY_QUERY_LIMIT ? `${memories.length}+` : `${memories.length}`;
+
   return (
     <div className="page-container">
       <div className="page-header-block flex-between" style={{ gap: "16px", flexWrap: "wrap" }}>
@@ -305,7 +311,7 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ daemonConnected }) => {
       <div className="caelus-kpi-grid">
         <div className="caelus-kpi-card">
           <div className="caelus-kpi-label">Loaded Memories</div>
-          <div className="caelus-kpi-value">{memories.length}</div>
+          <div className="caelus-kpi-value">{loadedMemoryCountLabel}</div>
         </div>
         <div className="caelus-kpi-card">
           <div className="caelus-kpi-label">Knowledge Entities</div>
@@ -339,7 +345,7 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ daemonConnected }) => {
             className={`caelus-tab-btn ${activeTab === "memories" ? "active" : ""}`}
             onClick={() => setActiveTab("memories")}
           >
-            Saved Memories ({memories.length})
+            Saved Memories ({loadedMemoryCountLabel})
           </button>
           <button
             className={`caelus-tab-btn ${activeTab === "graph" ? "active" : ""}`}
@@ -390,7 +396,7 @@ export const MemoryPage: React.FC<MemoryPageProps> = ({ daemonConnected }) => {
               memories.map((m) => (
                 <div key={m.id} className="caelus-list-row">
                   <div style={{ flex: 1 }}>
-                    <div style={{ fontSize: "13.5px", lineHeight: 1.45, color: "var(--text-primary)" }}>{m.content}</div>
+                    <div style={{ fontSize: "13.5px", lineHeight: 1.45, color: "var(--text-primary)" }}><MarkdownText content={m.content} compact /></div>
                     <div style={{ display: "flex", gap: "10px", marginTop: "6px", fontSize: "11.5px", color: "var(--text-muted)" }}>
                       <span className="card-badge" style={{ margin: 0 }}>{(m.memory_type || m.category || "fact").toUpperCase()}</span>
                       <span>Confidence: {Math.round((m.confidence ?? 0.9) * 100)}%</span>

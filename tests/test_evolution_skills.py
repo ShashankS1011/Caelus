@@ -369,10 +369,20 @@ async def test_telegram_bridge_fail_closed_scrub_and_hmac_callbacks() -> None:
     signed = bridge.sign_callback("approve", "req-1")
     # Tampered signature rejected
     assert bridge.resolve_callback_query({"from": {"id": 99999}, "message": {"chat": {"id": 99999}}, "data": signed[:-4] + "0000"}) is False
-    # Valid signature resolves with double_confirmed=True
-    assert bridge.resolve_callback_query({"from": {"id": 99999}, "message": {"chat": {"id": 99999}}, "data": signed}) is True
+    assert not fut.done()
+    # Tier-3 / double-confirmation approve rejected over Telegram (never sets double_confirmed=True)
+    assert bridge.resolve_callback_query({"from": {"id": 99999}, "message": {"chat": {"id": 99999}}, "data": signed}) is False
     res = await fut
-    assert res.approved is True and res.double_confirmed is True
+    assert res.approved is False and res.double_confirmed is False
+
+    # Tier-2 approve resolves with double_confirmed=False
+    fut2: asyncio.Future[ApprovalResponse] = loop.create_future()
+    bridge._pending_approvals["req-2"] = fut2
+    bridge._pending_meta["req-2"] = {"requires_double_confirmation": False}
+    signed2 = bridge.sign_callback("approve", "req-2")
+    assert bridge.resolve_callback_query({"from": {"id": 99999}, "message": {"chat": {"id": 99999}}, "data": signed2}) is True
+    res2 = await fut2
+    assert res2.approved is True and res2.double_confirmed is False
 
 
 def test_ollama_provider_disables_unbounded_thinking_for_qwen3() -> None:

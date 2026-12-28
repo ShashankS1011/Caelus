@@ -275,7 +275,8 @@ async def test_compact_preserves_latest_tool_turn_without_orphaning(tmp_path: Pa
         ChatMessage(role=Role.SYSTEM, content="System prompt"),
         ChatMessage(role=Role.USER, content="Old question about biology with long description."),
         ChatMessage(role=Role.ASSISTANT, content="Old answer about biology with extensive explanation."),
-        # Latest turn is tool call + tool response
+        # Latest user turn owns its tool call + tool response atomically
+        ChatMessage(role=Role.USER, content="Latest calculation request."),
         ChatMessage(role=Role.ASSISTANT, content=None, tool_calls=[tc]),
         ChatMessage(role=Role.TOOL, content="result: 42", tool_call_id="tc-latest"),
     ]
@@ -283,8 +284,9 @@ async def test_compact_preserves_latest_tool_turn_without_orphaning(tmp_path: Pa
     compacted, pruned = await compactor.compact(messages, budget_override=60)
     assert pruned > 0
 
-    # Compacted should keep system and latest tool turn (assistant + tool)
+    # Compacted should keep system and latest user + tool turn (never orphaned after system)
     assert compacted[0].role == Role.SYSTEM
+    assert compacted[1].role == Role.USER
     assert compacted[-2].role == Role.ASSISTANT
     assert compacted[-2].tool_calls is not None
     assert compacted[-1].role == Role.TOOL

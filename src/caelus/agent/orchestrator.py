@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
@@ -206,8 +207,11 @@ class TurnStateChanged(TurnEvent):
 
 
 _TOOL_CALL_TAG_RE = re.compile(r"(?is)<\s*tool_call\s*>(.*?)<\s*/\s*tool_call\s*>")
+_TOOL_CALL_OPEN_PREFIX_RE = re.compile(r"(?i)<\s*tool_call(?:\s|>|$)")
+_TOOL_CALL_CLOSE_TAG_RE = re.compile(r"(?i)<\s*/\s*tool_call\s*>")
 _MAX_TOOL_CALL_HOLDBACK = 4096
 _MAX_TOOL_CALL_REPAIR_LEN = 65536
+_MAX_STREAM_TOOL_CALL_SEGMENTS = 256
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _MD_FENCE_START_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*")
 _MD_FENCE_END_RE = re.compile(r"\s*```$")
@@ -298,6 +302,62 @@ def _sanitize_tool_output_tags(text: str) -> str:
     )
 
 
+def _new_tool_call_id(prefix: str = "tc", used: Optional[set[str]] = None) -> str:
+    """Generates a unique tool call ID bounded against collisions in `used`."""
+    clean_prefix = (prefix or "tc").strip()[:48] or "tc"
+    for _ in range(16):
+        candidate = f"{clean_prefix}_{uuid.uuid4().hex[:12]}"
+        if used is None or candidate not in used:
+            return candidate
+    raise RuntimeError("Failed to generate a unique tool_call_id after 16 attempts")
+
+
+def _canonical_tool_signature(name: str, arguments: Any) -> Tuple[str, str]:
+    """Returns canonical (tool_name, args_key) used to distinguish replays from ID collisions."""
+    if isinstance(arguments, dict):
+        return str(name or ""), json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    if isinstance(arguments, str):
+        stripped = arguments.strip()
+        if not stripped:
+            return str(name or ""), "{}"
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                return str(name or ""), json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        except Exception:
+            pass
+        return str(name or ""), stripped
+    return str(name or ""), "{}"
+
+
+def _normalize_tool_call_ids(
+    tool_calls: List[ToolCall],
+    seen_id_signatures: Dict[str, Tuple[str, str]],
+) -> List[str]:
+    """Ensures every ToolCall has a non-empty, collision-free ID and returns per-call dedup keys."""
+    used_ids = set(seen_id_signatures.keys())
+    dedup_keys: List[str] = []
+    for tc in tool_calls:
+        sig = _canonical_tool_signature(tc.name, tc.arguments)
+        raw_id = (tc.id or "").strip()
+        if not raw_id:
+            tc.id = _new_tool_call_id("tc", used_ids)
+            used_ids.add(tc.id)
+            seen_id_signatures[tc.id] = sig
+            dedup_keys.append(f"{sig[0]}:{sig[1]}")
+        elif raw_id in seen_id_signatures and seen_id_signatures[raw_id] != sig:
+            tc.id = _new_tool_call_id(raw_id, used_ids)
+            used_ids.add(tc.id)
+            seen_id_signatures[tc.id] = sig
+            dedup_keys.append(tc.id)
+        else:
+            tc.id = raw_id
+            used_ids.add(raw_id)
+            seen_id_signatures.setdefault(raw_id, sig)
+            dedup_keys.append(raw_id)
+    return dedup_keys
+
+
 def _split_tool_call_stream_buffer(buf: str) -> Tuple[str, str]:
     """Splits a streaming buffer into (safe_to_emit_now, holdback_for_next_chunk).
 
@@ -306,25 +366,51 @@ def _split_tool_call_stream_buffer(buf: str) -> Tuple[str, str]:
     """
     if "<" not in buf:
         return buf, ""
-    lower = buf.lower()
-    open_idx = lower.find("<tool_call")
-    if open_idx != -1:
-        close_idx = lower.find("</tool_call>", open_idx)
-        if close_idx == -1:
+    open_match = _TOOL_CALL_OPEN_PREFIX_RE.search(buf)
+    if open_match is not None:
+        open_idx = open_match.start()
+        close_match = _TOOL_CALL_CLOSE_TAG_RE.search(buf, open_idx)
+        if close_match is None:
             holdback = buf[open_idx:]
             if len(holdback) > _MAX_TOOL_CALL_HOLDBACK:
                 return buf, ""
             return buf[:open_idx], holdback
-        end_idx = close_idx + len("</tool_call>")
+        end_idx = close_match.end()
         # Both <tool_call> and </tool_call> exist; if caller didn't extract any valid
         # tool calls, flush through end_idx so subsequent tokens never stall behind it.
         return buf[:end_idx], buf[end_idx:]
 
     last_lt = buf.rfind("<")
-    tail = lower[last_lt:]
-    if "<tool_call".startswith(tail):
+    tail_compact = re.sub(r"\s+", "", buf[last_lt:].lower())
+    if "<tool_call".startswith(tail_compact):
         return buf[:last_lt], buf[last_lt:]
     return buf, ""
+
+
+def _drain_tool_call_stream_buffer(
+    buf: str,
+    allowed_names: set[str],
+) -> Tuple[List[ToolCall], List[str], str]:
+    """Extracts all closed <tool_call> blocks from a stream buffer without dropping 2nd+ blocks."""
+    extracted: List[ToolCall] = []
+    emitted: List[str] = []
+    remaining = buf
+    for _ in range(_MAX_STREAM_TOOL_CALL_SEGMENTS):
+        if not remaining:
+            break
+        segment, next_remaining = _split_tool_call_stream_buffer(remaining)
+        if not segment or len(next_remaining) >= len(remaining):
+            break
+        if _TOOL_CALL_CLOSE_TAG_RE.search(segment):
+            cleaned_seg, parsed_tcs = _extract_text_tool_calls(segment, allowed_names)
+            if parsed_tcs:
+                extracted.extend(parsed_tcs)
+            if cleaned_seg:
+                emitted.append(cleaned_seg)
+        else:
+            emitted.append(segment)
+        remaining = next_remaining
+    return extracted, emitted, remaining
 
 
 def _extract_allowed_tool_names(active_tools: Optional[List[Any]]) -> set[str]:
@@ -349,6 +435,8 @@ def _extract_text_tool_calls(text: str, allowed_names: set[str]) -> Tuple[str, L
         return text, []
 
     extracted: List[ToolCall] = []
+    used_ids: set[str] = set()
+    seen_sigs: Dict[str, Tuple[str, str]] = {}
 
     def _replace(match: re.Match[str]) -> str:
         raw_body = (match.group(1) or "").strip()
@@ -365,7 +453,16 @@ def _extract_text_tool_calls(text: str, allowed_names: set[str]) -> Tuple[str, L
             args_str = raw_args
         else:
             args_str = "{}"
-        call_id = str(data.get("id") or f"fallback_tc_{len(extracted) + 1}")
+        raw_id = str(data.get("id") or "").strip()
+        sig = _canonical_tool_signature(name, args_str)
+        if not raw_id:
+            call_id = _new_tool_call_id("fallback_tc", used_ids)
+        elif raw_id in seen_sigs and seen_sigs[raw_id] != sig:
+            call_id = _new_tool_call_id(raw_id, used_ids)
+        else:
+            call_id = raw_id
+        used_ids.add(call_id)
+        seen_sigs.setdefault(call_id, sig)
         extracted.append(ToolCall(id=call_id, name=name, arguments=args_str))
         return ""
 
@@ -639,14 +736,26 @@ class AgentOrchestrator:
         model_num_ctx: Optional[int] = None
         try:
             policy_val = getattr(getattr(self.gateway, "policy", None), "value", "")
-            if policy_val == "cloud_only":
-                cand_ctx = getattr(getattr(self.gateway, "openrouter", None), "context_window", None)
+            base_gw = getattr(self.gateway, "_gateway", self.gateway)
+            cloud_prov = getattr(self.gateway, "openrouter", None)
+            if cloud_prov is None:
+                cloud_prov = getattr(base_gw, "openrouter", None)
+            cloud_usable = cloud_prov is not None and (
+                not bool(getattr(cloud_prov, "requires_api_key", True))
+                or bool(str(getattr(cloud_prov, "api_key", "") or "").strip())
+            )
+            use_cloud_ctx = policy_val == "cloud_only" or (
+                policy_val == "auto_fallback"
+                and getattr(self.gateway, "task_tier", None) == "cloud"
+                and cloud_usable
+            )
+            if use_cloud_ctx:
+                cand_ctx = getattr(cloud_prov, "context_window", None)
             else:
                 cand_ctx = getattr(getattr(getattr(self.gateway, "ollama", None), "inference_config", None), "num_ctx", None)
             if isinstance(cand_ctx, int) and not isinstance(cand_ctx, bool) and cand_ctx > 0:
                 model_num_ctx = cand_ctx
-            if policy_val != "cloud_only" and model_num_ctx is not None:
-                base_gw = getattr(self.gateway, "_gateway", self.gateway)
+            if not use_cloud_ctx and model_num_ctx is not None:
                 gov = getattr(base_gw, "resource_governor", None)
                 if gov is not None and hasattr(gov, "get_effective_num_ctx"):
                     ol = getattr(self.gateway, "ollama", None)
@@ -667,6 +776,7 @@ class AgentOrchestrator:
         tool_schema_tokens = estimate_tools_tokens(initial_tools)
         dynamic_budget: Optional[int] = None
         working_history: List[ChatMessage] = [m.model_copy(deep=True) for m in history]
+        mid_turn_compact_kwargs: Dict[str, Any] = {"session_id": session_id}
 
         if self.compactor:
             _transition_state(TurnState.COMPACTING, "Compacting conversational context")
@@ -679,9 +789,10 @@ class AgentOrchestrator:
                     if isinstance(cand_budget, int) and not isinstance(cand_budget, bool):
                         dynamic_budget = cand_budget
                 sig_params = inspect.signature(self.compactor.compact).parameters
-                if "session_id" in sig_params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-                ):
+                accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                if "persist" in sig_params or accepts_varkw:
+                    mid_turn_compact_kwargs["persist"] = False
+                if "session_id" in sig_params or accepts_varkw:
                     compacted, _ = await self.compactor.compact(
                         list(history),
                         session_id=session_id,
@@ -696,6 +807,15 @@ class AgentOrchestrator:
                 logger.warning("Context compaction failed during turn: %s", e)
 
         executed_id_cache: Dict[str, str] = {}
+        seen_id_signatures: Dict[str, Tuple[str, str]] = {}
+        for prev_msg in history:
+            for prev_tc in getattr(prev_msg, "tool_calls", None) or ():
+                prev_id = (getattr(prev_tc, "id", None) or "").strip()
+                if prev_id:
+                    seen_id_signatures.setdefault(
+                        prev_id,
+                        _canonical_tool_signature(getattr(prev_tc, "name", ""), getattr(prev_tc, "arguments", "")),
+                    )
         usage_totals: Dict[str, int] = {
             "prompt_tokens": 0,
             "max_prompt_tokens": 0,
@@ -770,6 +890,7 @@ class AgentOrchestrator:
                 tc_stream_buf: str = ""
                 completed_tool_calls: List[ToolCall] = []
                 current_streaming_call: Optional[ToolCall] = None
+                has_native_tool_call: bool = False
                 response_call_cache: Dict[str, str] = {}
 
                 _transition_state(TurnState.STREAMING_LLM, f"Streaming LLM iteration {turn_counter}")
@@ -794,6 +915,7 @@ class AgentOrchestrator:
                             tc_stream_buf = ""
                             completed_tool_calls.clear()
                             current_streaming_call = None
+                            has_native_tool_call = False
                             subturn_usage = None
                             subturn_model = None
                             emitted_cold_failover = True
@@ -823,35 +945,20 @@ class AgentOrchestrator:
 
                         if getattr(chunk, "text_delta", None):
                             delta_txt = chunk.text_delta
-                            if fallback_parsing_active and not completed_tool_calls and current_streaming_call is None:
+                            if fallback_parsing_active and not has_native_tool_call:
                                 tc_stream_buf += delta_txt
-                                if "</tool_call>" in tc_stream_buf.lower():
-                                    cleaned_seg, parsed_tcs = _extract_text_tool_calls(tc_stream_buf, allowed_tool_names)
-                                    if parsed_tcs:
-                                        completed_tool_calls.extend(parsed_tcs)
-                                        tc_stream_buf = ""
-                                        if cleaned_seg:
-                                            full_reply.append(cleaned_seg)
-                                            total_tokens_streamed += 1
-                                            evt_chunk = TokenChunk(text=cleaned_seg)
-                                            await _emit_and_yield(evt_chunk)
-                                            yield evt_chunk
-                                    else:
-                                        emit_now, tc_stream_buf = _split_tool_call_stream_buffer(tc_stream_buf)
-                                        if emit_now:
-                                            full_reply.append(emit_now)
-                                            total_tokens_streamed += 1
-                                            evt_chunk = TokenChunk(text=emit_now)
-                                            await _emit_and_yield(evt_chunk)
-                                            yield evt_chunk
-                                else:
-                                    emit_now, tc_stream_buf = _split_tool_call_stream_buffer(tc_stream_buf)
-                                    if emit_now:
-                                        full_reply.append(emit_now)
-                                        total_tokens_streamed += 1
-                                        evt_chunk = TokenChunk(text=emit_now)
-                                        await _emit_and_yield(evt_chunk)
-                                        yield evt_chunk
+                                parsed_tcs, emit_segments, tc_stream_buf = _drain_tool_call_stream_buffer(
+                                    tc_stream_buf,
+                                    allowed_tool_names,
+                                )
+                                if parsed_tcs:
+                                    completed_tool_calls.extend(parsed_tcs)
+                                for emit_now in emit_segments:
+                                    full_reply.append(emit_now)
+                                    total_tokens_streamed += 1
+                                    evt_chunk = TokenChunk(text=emit_now)
+                                    await _emit_and_yield(evt_chunk)
+                                    yield evt_chunk
                             else:
                                 full_reply.append(delta_txt)
                                 total_tokens_streamed += 1
@@ -860,6 +967,7 @@ class AgentOrchestrator:
                                 yield evt_chunk
 
                         if getattr(chunk, "is_tool_call", False) and getattr(chunk, "tool_call_delta", None):
+                            has_native_tool_call = True
                             tc = chunk.tool_call_delta
                             if current_streaming_call is not None:
                                 is_prev_complete = is_complete_json_object(current_streaming_call.arguments)
@@ -924,7 +1032,7 @@ class AgentOrchestrator:
                     current_streaming_call = None
 
                 if tc_stream_buf:
-                    if fallback_parsing_active and not completed_tool_calls:
+                    if fallback_parsing_active and not has_native_tool_call:
                         cleaned_tail, tail_tcs = _extract_text_tool_calls(tc_stream_buf, allowed_tool_names)
                         if tail_tcs:
                             completed_tool_calls.extend(tail_tcs)
@@ -970,7 +1078,7 @@ class AgentOrchestrator:
                                 working_history, _ = await self.compactor.compact(
                                     working_history,
                                     budget_override=tight_budget,
-                                    session_id=session_id,
+                                    **mid_turn_compact_kwargs,
                                 )
                             except Exception:
                                 pass
@@ -1136,6 +1244,9 @@ class AgentOrchestrator:
                     yield evt_done
                     break
 
+                # Normalize missing/empty and colliding duplicate tool-call IDs before recording history
+                dedup_keys = _normalize_tool_call_ids(completed_tool_calls, seen_id_signatures)
+
                 # Record assistant message containing tool calls
                 asst_tc_msg = ChatMessage(
                     role=Role.ASSISTANT,
@@ -1169,14 +1280,7 @@ class AgentOrchestrator:
                     else:
                         args_dict = {}
 
-                    # Deduplication key combines ID (if available) or tool name + arguments
-                    if tc.id:
-                        dedup_key = tc.id
-                    else:
-                        try:
-                            dedup_key = f"{tc.name}:{json.dumps(args_dict, sort_keys=True)}"
-                        except Exception:
-                            dedup_key = f"{tc.name}:{tc.arguments}"
+                    dedup_key = dedup_keys[idx]
 
                     cached_result: Optional[str] = None
                     if dedup_key in response_call_cache:
@@ -1214,7 +1318,7 @@ class AgentOrchestrator:
                                     working_history, _ = await self.compactor.compact(
                                         working_history,
                                         budget_override=dynamic_budget,
-                                        session_id=session_id,
+                                        **mid_turn_compact_kwargs,
                                     )
                         cached_env = ToolResultEnvelope(
                             tool_name=tc.name,
@@ -1422,7 +1526,7 @@ class AgentOrchestrator:
                                 working_history, _ = await self.compactor.compact(
                                     working_history,
                                     budget_override=dynamic_budget,
-                                    session_id=session_id,
+                                    **mid_turn_compact_kwargs,
                                 )
 
                     tool_dur_ms = round(max(0.0, (time.perf_counter() - t_tool_start) * 1000.0), 2)

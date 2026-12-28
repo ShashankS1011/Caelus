@@ -9,7 +9,6 @@ import shutil
 import sys
 from typing import Literal, Optional, Union
 from pydantic import BaseModel, Field, ValidationError, field_validator
-import keyring
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +42,11 @@ class SpeechConfig(BaseModel):
     tts_voice: str = Field(default="af_heart", description="Default voice identifier for Kokoro TTS (e.g. af_heart, am_adam)")
     tts_speed: float = Field(default=1.0, description="Speech playback speed multiplier")
     tts_sample_rate: int = Field(default=24000, description="Audio sample rate (24000 Hz for Kokoro, 22050 Hz for Piper)")
+    tts_provider: str = Field(default="builtin", description="Active TTS provider: builtin, piper, or cosyvoice")
+    piper_binary_path: str = Field(default="piper", description="Path or executable name for optional Piper CLI binary")
+    piper_model_path: str = Field(default="", description="Path to optional Piper .onnx voice model file")
+    cosyvoice_host: str = Field(default="127.0.0.1", description="Loopback host for optional local CosyVoice server")
+    cosyvoice_port: int = Field(default=50000, description="TCP port for optional local CosyVoice server")
     input_device: Optional[int] = Field(default=None, description="Optional sounddevice input device index (None = system default)")
     output_device: Optional[int] = Field(default=None, description="Optional sounddevice output device index (None = system default)")
     companion_voices: dict[str, str] = Field(
@@ -495,19 +499,31 @@ def setup_logging(
 # Windows DPAPI Keyring Secret Store
 # =====================================================================
 
+def _get_keyring():
+    import keyring
+
+    return keyring.get_keyring()
+
+
 def set_api_key(service: str, key: str) -> None:
     """Stores a secret securely in Windows Credential Manager via keyring."""
-    kr = keyring.get_keyring()
-    kr.set_password(SERVICE_NAME, service, key)
+    clean_key = (key or "").strip()
+    if not clean_key:
+        raise ValueError("API key cannot be empty")
+    kr = _get_keyring()
+    kr.set_password(SERVICE_NAME, service, clean_key)
 
 
 def get_api_key(service: str) -> Optional[str]:
     """Retrieves a secret from environment variables or Windows Credential Manager via keyring."""
+    svc = (service or "").strip().lower()
     # 1. Check process environment variables (e.g. OPENROUTER_API_KEY, CAELUS_OPENROUTER_API_KEY)
     env_candidates = [
-        f"{service.upper()}_API_KEY",
-        f"CAELUS_{service.upper()}_API_KEY",
+        f"{svc.upper()}_API_KEY",
+        f"CAELUS_{svc.upper()}_API_KEY",
     ]
+    if svc == "gemini":
+        env_candidates.append("GOOGLE_API_KEY")
     for env_var in env_candidates:
         val = os.environ.get(env_var)
         if val and val.strip():
@@ -515,17 +531,21 @@ def get_api_key(service: str) -> Optional[str]:
 
     # 2. Check Windows Credential Manager via keyring
     try:
-        kr = keyring.get_keyring()
-        return kr.get_password(SERVICE_NAME, service)
-    except Exception:
+        kr = _get_keyring()
+        val = kr.get_password(SERVICE_NAME, service)
+        if isinstance(val, str):
+            return val.strip() or None
+        return None
+    except Exception as exc:
+        logger.warning("Failed reading API key for service '%s' from keyring: %s", svc or service, exc)
         return None
 
 
 def delete_api_key(service: str) -> None:
     """Removes a secret from Windows Credential Manager."""
     try:
-        kr = keyring.get_keyring()
+        kr = _get_keyring()
         kr.delete_password(SERVICE_NAME, service)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed deleting API key for service '%s' from keyring: %s", service, exc)
 

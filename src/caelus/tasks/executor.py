@@ -10,7 +10,7 @@ import logging
 import time
 import unittest.mock
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Union
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple, Union
 
 from caelus.protocols import PermissionDeniedError, ToolExecutionError
 from caelus.security.approval_manager import ApprovalHandler, ApprovalManager
@@ -36,12 +36,66 @@ from caelus.types import PermissionTier
 
 logger = logging.getLogger(__name__)
 
+_COMMAND_TOOLS = frozenset({"powershell_exec", "run_build_tests"})
+
+
+def _parse_exit_code(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_command_execution_status(tool_output: Any) -> Tuple[Optional[int], bool]:
+    """Extracts (exit_code, timed_out) from ProcessResult-like objects, dicts, or JSON dict strings."""
+    if tool_output is None:
+        return (None, False)
+
+    payload: Any = tool_output
+    if isinstance(tool_output, str):
+        stripped = tool_output.strip()
+        if not (stripped.startswith("{") and stripped.endswith("}")):
+            return (None, False)
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, TypeError):
+            return (None, False)
+        if not isinstance(parsed, dict) or ("exit_code" not in parsed and "timed_out" not in parsed):
+            return (None, False)
+        payload = parsed
+
+    if isinstance(payload, dict):
+        exit_code = _parse_exit_code(payload.get("exit_code"))
+        raw_timed_out = payload.get("timed_out")
+        return (exit_code, raw_timed_out if isinstance(raw_timed_out, bool) else False)
+
+    exit_code = _parse_exit_code(getattr(payload, "exit_code", None))
+    raw_timed_out = getattr(payload, "timed_out", False)
+    return (exit_code, raw_timed_out if isinstance(raw_timed_out, bool) else False)
+
+
+def _command_failure_reason(tool_output: Any) -> Optional[str]:
+    """Returns a failure message when structured output indicates timeout or non-zero exit_code."""
+    exit_code, timed_out = _extract_command_execution_status(tool_output)
+    if timed_out:
+        return f"Command timed out (exit_code={exit_code})" if exit_code is not None else "Command timed out"
+    if exit_code is not None and exit_code != 0:
+        return f"Command exited with non-zero status {exit_code}"
+    return None
+
 
 def verify_postcondition(
     verification: StepVerification,
     workspace_root: Optional[Path] = None,
     step: Optional[TaskStep] = None,
     custom_verifiers: Optional[Dict[str, Callable[..., bool]]] = None,
+    tool_output: Any = None,
 ) -> bool:
     """Deterministically verifies actual OS / filesystem state against step post-condition assertions.
 
@@ -101,6 +155,12 @@ def verify_postcondition(
             if step is not None and step.error:
                 verification.passed = False
                 verification.message = f"Command execution failed: {step.error}"
+                return False
+            status_source = tool_output if tool_output is not None else (step.result if step is not None else None)
+            failure_reason = _command_failure_reason(status_source)
+            if failure_reason:
+                verification.passed = False
+                verification.message = f"Command execution failed: {failure_reason}"
                 return False
             verification.passed = True
             verification.message = "Command executed with status zero."
@@ -432,6 +492,11 @@ class TaskExecutor:
         )
 
         # 1. Execute tool if specified (with idempotency skip & transient retry support)
+        last_tool_output: Any = None
+        command_failure: Optional[str] = None
+        is_command_step = (step.tool_name in _COMMAND_TOOLS) or (
+            step.verification is not None and step.verification.type == VerificationType.COMMAND_SUCCESS
+        )
         if step.tool_name:
             if not step.idempotency_key:
                 step.idempotency_key = self.compute_step_idempotency_key(plan, step)
@@ -446,6 +511,7 @@ class TaskExecutor:
 
             if cached_idem is not None:
                 step.result = str(cached_idem.get("result") or "")
+                step.error = None
             else:
                 max_attempts = 1 + max(
                     int(getattr(step, "max_retries", 0) or 0),
@@ -493,7 +559,13 @@ class TaskExecutor:
                             session_id=session_id,
                             turn_id=step.id,
                         )
+                        last_tool_output = tool_output
+                        command_failure = _command_failure_reason(tool_output) if is_command_step else None
                         step.result = str(tool_output)
+                        if command_failure:
+                            step.error = command_failure
+                        else:
+                            step.error = None
                         last_exc = None
                         break
                     except PermissionDeniedError as pde:
@@ -543,6 +615,7 @@ class TaskExecutor:
                 workspace_root=self.workspace_root,
                 step=step,
                 custom_verifiers=self.custom_verifiers,
+                tool_output=last_tool_output,
             )
             if not verified:
                 step.status = TaskStatus.FAILED
@@ -556,6 +629,19 @@ class TaskExecutor:
                     error=step.error,
                 )
                 return
+
+        if command_failure:
+            step.status = TaskStatus.FAILED
+            step.error = command_failure
+            step.completed_at = time.time()
+            plan.updated_at = time.time()
+            yield StepFailedEvent(
+                plan_id=plan.id,
+                step_id=step.id,
+                step_title=step.title,
+                error=step.error,
+            )
+            return
 
         step.status = TaskStatus.COMPLETED
         step.completed_at = time.time()
@@ -619,13 +705,14 @@ class TaskExecutor:
         yield evt_started
 
         if not plan.steps:
-            summary = "Plan has no steps to execute."
+            summary = "Plan has no steps to execute; marking failed."
             plan.final_summary = summary
-            plan.status = TaskStatus.COMPLETED
+            plan.status = TaskStatus.FAILED
             plan.updated_at = time.time()
+            plan.execution_log.append(summary)
             evt_completed = PlanCompletedEvent(
                 plan_id=plan.id,
-                success=True,
+                success=False,
                 completed_steps=0,
                 total_steps=0,
                 summary=summary,
