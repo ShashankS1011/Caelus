@@ -1,6 +1,7 @@
 """Typed Win32 ctypes signatures shared by Windows facing modules."""
 
 import ctypes
+import weakref
 from ctypes import wintypes
 from typing import Any
 
@@ -43,21 +44,24 @@ class CRYPTPROTECT_PROMPTSTRUCT(ctypes.Structure):
     ]
 
 
-_configured: dict = {}
+_configured: "weakref.WeakKeyDictionary[Any, dict[str, tuple[tuple[Any, ...], Any]]]" = weakref.WeakKeyDictionary()
 
 
 def _set_signature(dll: Any, name: str, argtypes: list, restype: Any) -> None:
-    key = (id(dll), name)
     signature = (tuple(argtypes), restype)
-    cached = _configured.get(key)
-    if cached is not None and cached[0] is dll and cached[1] == signature:
+    try:
+        signatures = _configured.setdefault(dll, {})
+    except TypeError:
+        signatures = None
+    if signatures is not None and signatures.get(name) == signature:
         return
     func = getattr(dll, name, None)
     if func is None:
         return
     func.argtypes = argtypes
     func.restype = restype
-    _configured[key] = (dll, signature)
+    if signatures is not None:
+        signatures[name] = signature
 
 
 def configure_kernel32(

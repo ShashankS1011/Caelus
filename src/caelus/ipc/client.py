@@ -48,36 +48,6 @@ if sys.platform == "win32":
         ]
 
     configure_kernel32(_k32, security_attributes=SECURITY_ATTRIBUTES, overlapped=_ClientOverlapped)
-    _k32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-    ]
-    _k32.CreateFileW.restype = wintypes.HANDLE
-    _k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
-    _k32.CreateEventW.restype = wintypes.HANDLE
-    _k32.ResetEvent.argtypes = [wintypes.HANDLE]
-    _k32.ResetEvent.restype = wintypes.BOOL
-    _k32.ReadFile.argtypes = [
-        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(_ClientOverlapped),
-    ]
-    _k32.ReadFile.restype = wintypes.BOOL
-    _k32.WriteFile.argtypes = [
-        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(_ClientOverlapped),
-    ]
-    _k32.WriteFile.restype = wintypes.BOOL
-    _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    _k32.WaitForSingleObject.restype = wintypes.DWORD
-    _k32.GetOverlappedResult.argtypes = [
-        wintypes.HANDLE, ctypes.POINTER(_ClientOverlapped),
-        ctypes.POINTER(wintypes.DWORD), wintypes.BOOL,
-    ]
-    _k32.GetOverlappedResult.restype = wintypes.BOOL
-    _k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ClientOverlapped)]
-    _k32.CancelIoEx.restype = wintypes.BOOL
-    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    _k32.CloseHandle.restype = wintypes.BOOL
 else:
     _k32 = None
 

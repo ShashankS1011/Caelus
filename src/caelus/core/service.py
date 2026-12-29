@@ -51,7 +51,7 @@ from caelus.security.audit_ledger import AuditIntegrityError, AuditLedger
 from caelus.security.firewall import ExecutionFirewall
 from caelus.telemetry import LatencyTelemetry, scrub_telemetry_metadata
 from caelus.types import ChatMessage, Role
-from caelus.win32_types import configure_advapi32, configure_kernel32, configure_user32
+from caelus.win32_types import configure_advapi32, configure_kernel32, configure_shcore, configure_user32
 
 logger = logging.getLogger(__name__)
 _MAX_SESSION_SNAPSHOTS = 64
@@ -1407,6 +1407,7 @@ class CaelusCoreService:
                     user32.SetProcessDpiAwarenessContext(wintypes.HANDLE(-4))
                 else:
                     shcore = ctypes.WinDLL("shcore", use_last_error=True)
+                    configure_shcore(shcore)
                     shcore.SetProcessDpiAwareness(2)
             except Exception:
                 pass
